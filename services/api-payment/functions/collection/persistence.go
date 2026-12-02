@@ -63,6 +63,8 @@ var ErrReferenceUsed = errors.New("referencia financiera ya registrada")
 var ErrNotFound = errors.New("cuenta no encontrada")
 
 type record struct {
+	ProviderPaymentID    string                         `dynamodbav:"providerPaymentId,omitempty"`
+	DeletionAudit        *collection.Audit              `dynamodbav:"deletionAudit,omitempty"`
 	Rendition            *RenditionState                `dynamodbav:"rendition,omitempty"`
 	RenditionResult      *RenditionResult               `dynamodbav:"renditionResult,omitempty"`
 	AttemptID            string                         `dynamodbav:"attemptId,omitempty"`

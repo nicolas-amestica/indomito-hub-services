@@ -17,6 +17,7 @@ type AccountAttemptSummary struct {
 	InstallmentID string `json:"installmentId"`
 	Amount        int64  `json:"amount"`
 	Status        string `json:"status"`
+	PaymentID     string `json:"paymentId,omitempty"`
 }
 type AccountAttemptPage struct {
 	Items      []AccountAttemptSummary `json:"items"`
@@ -54,6 +55,11 @@ func (a AccountAttemptsApp) Handle(ctx context.Context, req events.APIGatewayV2H
 		if attributevalue.UnmarshalMap(raw, &row) != nil || row.Attempt == nil || row.AccountID != id {
 			return adminFailure(req, 503, "SERVICE_UNAVAILABLE")
 		}
+		checkout, checkoutErr := a.Accounts.read(ctx, "ATTEMPT#"+row.Attempt.ID, "CHECKOUT")
+		paymentID := ""
+		if checkoutErr == nil && checkout.Checkout != nil && checkout.AccountID == id {
+			paymentID = checkout.Checkout.PaymentID
+		}
 		status := "RECONCILIATION_REQUIRED"
 		if resolution, e := a.Accounts.read(ctx, "ATTEMPT#"+row.Attempt.ID, "RESOLUTION"); e == nil && resolution.Event != nil {
 			if resolution.Event.Type == "PAYMENT_REVERSED_BY_PROVIDER" {
@@ -67,10 +73,10 @@ func (a AccountAttemptsApp) Handle(ctx context.Context, req events.APIGatewayV2H
 			} else {
 				status = "REVIEW_REQUIRED"
 			}
-		} else if checkout, e := a.Accounts.read(ctx, "ATTEMPT#"+row.Attempt.ID, "CHECKOUT"); e == nil && checkout.Checkout != nil {
+		} else if paymentID != "" {
 			status = "PENDING_OR_EXPIRED"
 		}
-		page.Items = append(page.Items, AccountAttemptSummary{ID: row.Attempt.ID, InstallmentID: row.Attempt.InstallmentID, Amount: row.Attempt.Amount, Status: status})
+		page.Items = append(page.Items, AccountAttemptSummary{ID: row.Attempt.ID, InstallmentID: row.Attempt.InstallmentID, Amount: row.Attempt.Amount, Status: status, PaymentID: paymentID})
 	}
 	if sk, ok := out.LastEvaluatedKey["sk"].(*types.AttributeValueMemberS); ok {
 		page.NextCursor = strings.TrimPrefix(sk.Value, "ATTEMPT#")

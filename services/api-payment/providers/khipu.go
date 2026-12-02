@@ -195,6 +195,25 @@ func (k *Khipu) InspectPayment(ctx context.Context, paymentID, transactionID str
 	return out, nil
 }
 
+// DeletePendingPayment elimina el cobro por su identificador en Khipu.
+func (k *Khipu) DeletePendingPayment(ctx context.Context, paymentID string) error {
+	if !khipuID.MatchString(paymentID) {
+		return ErrVerification
+	}
+	deleteCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var reply struct {
+		Message string `json:"message"`
+	}
+	if err := k.request(deleteCtx, http.MethodDelete, "/v3/payments/"+paymentID, nil, &reply); err != nil {
+		return err
+	}
+	if strings.TrimSpace(reply.Message) == "" {
+		return &KhipuError{Code: "INVALID_RESPONSE", HTTPStatus: http.StatusOK}
+	}
+	return nil
+}
+
 func (k *Khipu) request(ctx context.Context, method, path string, body []byte, result any) error {
 	requestCtx := ctx
 	if method == http.MethodGet {
@@ -231,37 +250,53 @@ func (k *Khipu) request(ctx context.Context, method, path string, body []byte, r
 	return nil
 }
 
+// KhipuSignatureError identifica la causa sin incluir el contenido recibido.
+type KhipuSignatureError string
+
+func (e KhipuSignatureError) Error() string { return string(e) }
+
+func (e KhipuSignatureError) Unwrap() error { return ErrVerification }
+
 // VerifyKhipuSignature authenticates the exact raw webhook body, before parsing.
 // Replay protection additionally requires durable payment/event deduplication.
 func VerifyKhipuSignature(raw []byte, header, secret string, now time.Time) error {
 	if len(raw) == 0 || len(raw) > 64*1024 || len(header) > 256 || secret == "" {
-		return ErrVerification
+		return KhipuSignatureError("invalid_signature_input")
+	}
+	if header == "" {
+		return KhipuSignatureError("missing_signature_header")
 	}
 	parts := strings.Split(header, ",")
 	if len(parts) != 2 {
-		return ErrVerification
+		return KhipuSignatureError("invalid_signature_header")
 	}
 	values := map[string]string{}
 	for _, part := range parts {
 		key, value, ok := strings.Cut(strings.TrimSpace(part), "=")
 		if !ok || (key != "t" && key != "s") || values[key] != "" || value == "" {
-			return ErrVerification
+			return KhipuSignatureError("invalid_signature_header")
 		}
 		values[key] = value
 	}
 	stamp, err := strconv.ParseInt(values["t"], 10, 64)
-	if err != nil || stamp < now.Add(-5*time.Minute).UnixMilli() || stamp > now.Add(5*time.Minute).UnixMilli() {
-		return ErrVerification
+	if err != nil {
+		return KhipuSignatureError("invalid_timestamp")
+	}
+	if stamp < now.Add(-5*time.Minute).UnixMilli() {
+		return KhipuSignatureError("expired_timestamp")
+	}
+	if stamp > now.Add(5*time.Minute).UnixMilli() {
+		return KhipuSignatureError("future_timestamp")
 	}
 	signature, err := base64.StdEncoding.DecodeString(values["s"])
 	if err != nil || len(signature) != sha256.Size {
-		return ErrVerification
+		return KhipuSignatureError("invalid_signature_encoding")
 	}
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(values["t"] + "."))
 	mac.Write(raw)
 	if !hmac.Equal(signature, mac.Sum(nil)) {
-		return ErrVerification
+		return KhipuSignatureError("signature_mismatch")
 	}
 	return nil
 }

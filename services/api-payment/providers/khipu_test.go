@@ -178,15 +178,52 @@ func TestKhipuSignatureRawBodyAndFreshness(t *testing.T) {
 		body   []byte
 		header string
 		now    time.Time
+		want   KhipuSignatureError
 	}{
-		{append(append([]byte{}, body...), ' '), header, now},
-		{body, header, now.Add(6 * time.Minute)},
-		{body, header, now.Add(-6 * time.Minute)},
-		{body, header + ",t=" + stamp, now},
-		{body, "t=" + stamp + ",s=invalid", now},
+		{append(append([]byte{}, body...), ' '), header, now, "signature_mismatch"},
+		{body, header, now.Add(6 * time.Minute), "expired_timestamp"},
+		{body, header, now.Add(-6 * time.Minute), "future_timestamp"},
+		{body, header + ",t=" + stamp, now, "invalid_signature_header"},
+		{body, "t=" + stamp + ",s=invalid", now, "invalid_signature_encoding"},
+		{body, "", now, "missing_signature_header"},
 	} {
-		if VerifyKhipuSignature(tc.body, tc.header, secret, tc.now) == nil {
-			t.Fatal("invalid signature accepted")
+		if err := VerifyKhipuSignature(tc.body, tc.header, secret, tc.now); !errors.Is(err, tc.want) || !errors.Is(err, ErrVerification) {
+			t.Fatalf("got %v, want %s", err, tc.want)
 		}
+	}
+}
+
+func TestDeletePendingPaymentUsesProviderContract(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		valid  bool
+	}{
+		{http.StatusOK, `{"message":"deleted"}`, true},
+		{http.StatusOK, `{}`, false},
+		{http.StatusForbidden, `{"message":"forbidden"}`, false},
+		{http.StatusNotFound, `{"message":"not found"}`, false},
+	} {
+		t.Run(strconv.Itoa(tc.status)+tc.body, func(t *testing.T) {
+			k, err := NewKhipu("synthetic-key", 123)
+			if err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			k.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if req.Method != http.MethodDelete || req.URL.String() != "https://payment-api.khipu.com/v3/payments/abc123def456" ||
+					req.Header.Get("x-api-key") != "synthetic-key" {
+					t.Fatal("unexpected deletion request")
+				}
+				return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})
+			if err := k.DeletePendingPayment(context.Background(), "../wrong"); err == nil || calls != 0 {
+				t.Fatal("invalid ID reached the provider")
+			}
+			if err := k.DeletePendingPayment(context.Background(), "abc123def456"); (err == nil) != tc.valid || calls != 1 {
+				t.Fatalf("err=%v, calls=%d", err, calls)
+			}
+		})
 	}
 }

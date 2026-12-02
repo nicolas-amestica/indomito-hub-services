@@ -100,7 +100,7 @@ func (s Service) CreateCheckout(ctx context.Context, gateway CheckoutGateway, st
 	if installmentNumber < 1 {
 		return CheckoutResult{}, domain.ErrInvalid
 	}
-	subject := fmt.Sprintf("Pago cuota %d de gira %s", installmentNumber, a.TripID)
+	subject := fmt.Sprintf("Pago cuota %d de gira %s · Ref. %s", installmentNumber, a.TripID, attempt.ID)
 	if stage == "dev" {
 		subject += " — prueba DEV sin dinero real"
 	}

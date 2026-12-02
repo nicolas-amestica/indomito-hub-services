@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"log"
 	"strings"
 	"time"
 
@@ -53,16 +54,20 @@ func (a WebhookApp) Handle(ctx context.Context, req events.APIGatewayV2HTTPReque
 		return webhookResponse(413)
 	}
 	signature := ""
+	foundSignature := false
 	for name, value := range req.Headers {
 		if strings.EqualFold(name, "x-khipu-signature") {
-			if signature != "" {
+			if foundSignature {
+				log.Printf("khipu webhook rejected traceId=%q reason=duplicate_signature_header", req.RequestContext.RequestID)
 				return webhookResponse(401)
 			}
+			foundSignature = true
 			signature = value
 		}
 	}
 	now := a.Now()
-	if providers.VerifyKhipuSignature(body, signature, a.Secret, now) != nil {
+	if err := providers.VerifyKhipuSignature(body, signature, a.Secret, now); err != nil {
+		log.Printf("khipu webhook rejected traceId=%q reason=%q", req.RequestContext.RequestID, err.Error())
 		return webhookResponse(401)
 	}
 	var notification struct {

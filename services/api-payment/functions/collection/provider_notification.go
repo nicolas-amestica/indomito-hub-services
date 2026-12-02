@@ -21,6 +21,10 @@ type ProviderNotification struct {
 	ReceivedAt time.Time `json:"receivedAt"`
 }
 
+func khipuNotificationKey(paymentID string) string {
+	return "PROVIDER_NOTIFICATION#khipu#" + paymentID
+}
+
 // ReceiveProviderNotification persiste la señal autenticada y su trabajo antes de
 // intentar aplicar dinero. No guarda el cuerpo, firma, correo ni secretos.
 func (s Service) ReceiveProviderNotification(ctx context.Context, notification ProviderNotification) error {
@@ -29,7 +33,7 @@ func (s Service) ReceiveProviderNotification(ctx context.Context, notification P
 	}
 	digest := sha256.Sum256([]byte(notification.AttemptID + "\x00" + notification.PaymentID))
 	fingerprint := hex.EncodeToString(digest[:])
-	pk := "PROVIDER_NOTIFICATION#khipu#" + notification.PaymentID
+	pk := khipuNotificationKey(notification.PaymentID)
 	row := record{PK: pk, SK: "META", Version: 1, Status: "PENDING", Fingerprint: fingerprint, ProviderNotification: &notification}
 	job := record{PK: "PROVIDER_JOB#" + notification.ReceivedAt.UTC().Format(time.DateOnly), SK: "PENDING#" + notification.PaymentID, Version: 1, Status: "PENDING", Fingerprint: fingerprint, AccountID: notification.AttemptID}
 	first, err := s.put(row, "attribute_not_exists(pk)", nil)

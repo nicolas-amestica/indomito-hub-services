@@ -14,12 +14,14 @@ type PaymentInspector interface {
 	InspectPayment(context.Context, string, string) (providers.VerifiedPayment, error)
 }
 type AttemptReconciliationState struct {
-	AttemptID      string `json:"attemptId"`
-	PaymentID      string `json:"paymentId"`
-	Status         string `json:"status"`
-	ProviderStatus string `json:"providerStatus"`
-	ProviderDetail string `json:"providerDetail"`
-	Amount         int64  `json:"amount"`
+	AttemptID       string `json:"attemptId"`
+	PaymentID       string `json:"paymentId"`
+	Status          string `json:"status"`
+	ProviderStatus  string `json:"providerStatus"`
+	ProviderDetail  string `json:"providerDetail"`
+	Amount          int64  `json:"amount"`
+	CanDelete       bool   `json:"canDelete,omitempty"`
+	providerPayment providers.VerifiedPayment
 }
 
 func (s Service) ReconcileProviderAttempt(ctx context.Context, inspector PaymentInspector, verifier PaymentVerifier, attemptID, suppliedPaymentID string, audit domain.Audit, now time.Time, zone *time.Location) (AttemptReconciliationState, error) {
@@ -64,7 +66,7 @@ func (s Service) ReconcileProviderAttempt(ctx context.Context, inspector Payment
 	if err != nil {
 		return AttemptReconciliationState{}, providers.ErrVerification
 	}
-	state := AttemptReconciliationState{AttemptID: attemptID, PaymentID: paymentID, Status: "PENDING", ProviderStatus: verified.Status, ProviderDetail: verified.StatusDetail, Amount: amount}
+	state := AttemptReconciliationState{AttemptID: attemptID, PaymentID: paymentID, Status: "PENDING", ProviderStatus: verified.Status, ProviderDetail: verified.StatusDetail, Amount: amount, providerPayment: verified}
 	if verified.Status == "done" && verified.StatusDetail == "normal" {
 		change, e := s.ConfirmProviderCheckout(ctx, verifier, attemptID, paymentID, now, zone)
 		if e != nil {
@@ -128,6 +130,10 @@ func (s Service) ReconcileProviderAttempt(ctx context.Context, inspector Payment
 		}
 	}
 	if deletedUnpaid || (verified.Status == "pending" && finalDetail && !verified.ExpiresDate.IsZero() && !verified.ExpiresDate.After(now)) {
+		if amount != attempt.Amount {
+			state.Status = "REVIEW_REQUIRED"
+			return state, nil
+		}
 		account, e := s.GetAccount(ctx, attempt.AccountID)
 		if e != nil {
 			return AttemptReconciliationState{}, e
