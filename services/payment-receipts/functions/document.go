@@ -71,12 +71,7 @@ func renderReceipt(model receiptModel) (renderedDocument, error) {
 	pdfbrand.DrawHeader(pdf)
 	pdfbrand.DrawFooter(pdf)
 	writeCenteredPDFText(pdf, "regular", 12, 255, 255, 255, receiptPageWidth/2, 84, receiptTagline)
-	writeCenteredPDFText(pdf, "regular", 10, 255, 255, 255, receiptPageWidth/2, 102, "Comprobante de registro de pago")
-	stageLabel := "PRODUCCIÓN"
-	if os.Getenv("APP_STAGE") != "prd" {
-		stageLabel = "AMBIENTE DE DESARROLLO"
-	}
-	writePDFText(pdf, "bold", 11, 28, 28, 28, 48, 178, stageLabel)
+	writePDFText(pdf, "bold", 11, 28, 28, 28, 48, 178, "Comprobante de registro de pago")
 	writePDFText(pdf, "regular", 10, 28, 28, 28, 48, 196, "Este documento no es una boleta ni una factura emitida por el SII.")
 
 	identity := model.AccountID
@@ -118,18 +113,17 @@ func renderReceipt(model receiptModel) (renderedDocument, error) {
 	writePDFText(pdf, "regular", 9, 28, 28, 28, 48, 520, noteLine1)
 	writePDFText(pdf, "regular", 9, 28, 28, 28, 48, 536, noteLine2)
 	if model.Version == 3 {
-		writePDFText(pdf, "regular", 8, 97, 97, 97, 48, 566, "Las devoluciones se registran por separado y no eliminan el ingreso original.")
 		if err := drawReceiptVerification(pdf, model.VerificationURL, model.ID); err != nil {
 			return renderedDocument{}, err
 		}
 	} else {
-		writeWrapped(pdf, "regular", 9, 97, 97, 97, 48, 580, 499, "Conserva el número de comprobante para consultas. Las devoluciones se registran por separado y no eliminan el ingreso original.")
+		writeWrapped(pdf, "regular", 9, 97, 97, 97, 48, 580, 499, "Conserva el número de comprobante para consultas.")
 	}
-	footerStage := "PRD"
+	footerStage := ""
 	if os.Getenv("APP_STAGE") != "prd" {
-		footerStage = "DEV"
+		footerStage = " · DEV"
 	}
-	writePDFText(pdf, "regular", 8, 97, 97, 97, 48, 806, fmt.Sprintf("Giras Indómito · Registro financiero · %s · Documento v%d", footerStage, model.Version))
+	writePDFText(pdf, "regular", 8, 97, 97, 97, 48, 806, fmt.Sprintf("Giras Indómito · Registro financiero%s · Documento v%d", footerStage, model.Version))
 	bytes, err := pdf.GetBytesPdfReturnErr()
 	if err != nil {
 		return renderedDocument{}, fmt.Errorf("generar comprobante: %w", err)
