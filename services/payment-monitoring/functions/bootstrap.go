@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-lambda-go/events"
@@ -40,11 +41,16 @@ func New(ctx context.Context) (*App, error) {
 	}
 	app := &App{db: dynamoStore{client: dynamodb.NewFromConfig(cfg), table: table}, ssm: ssm.NewFromConfig(cfg), stage: stage, topic: topic, region: cfg.Region, log: zap.NewExample()}
 	if stage == "prd" {
-		queueURL := os.Getenv("RECEIVED_DTE_DLQ_URL")
-		if queueURL == "" {
+		queueURLs := strings.Split(os.Getenv("MONITORED_DLQ_URLS"), ",")
+		if len(queueURLs) == 0 {
 			return nil, errors.New("DTE_MONITOR_ENV_INVALID")
 		}
-		app.received = receivedAWSProbe{db: app.db.client, metrics: cloudwatch.NewFromConfig(cfg), queue: sqs.NewFromConfig(cfg), table: table, queueURL: queueURL, stage: stage}
+		for _, queueURL := range queueURLs {
+			if !strings.HasPrefix(queueURL, "https://sqs.") {
+				return nil, errors.New("DTE_MONITOR_ENV_INVALID")
+			}
+		}
+		app.received = receivedAWSProbe{db: app.db.client, metrics: cloudwatch.NewFromConfig(cfg), queue: sqs.NewFromConfig(cfg), table: table, queueURLs: queueURLs, stage: stage}
 	}
 	return app, nil
 }

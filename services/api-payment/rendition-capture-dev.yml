@@ -213,7 +213,7 @@ Resources:
     Type: AWS::Events::Rule
     Condition: IsAuthorizedDev
     Properties:
-      ScheduleExpression: rate(1 minute)
+      ScheduleExpression: rate(5 minutes)
       State: ENABLED
       Targets:
         - Id: RenditionWorker
@@ -242,78 +242,3 @@ Resources:
       TopicArn: !Ref AlertsTopic
       Protocol: email
       Endpoint: !Ref AlertEmail
-  ReceiverErrorsAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Condition: IsAuthorizedDev
-    Properties:
-      AlarmDescription: Error del receptor DEV; comprobar configuracion y persistencia.
-      Namespace: AWS/Lambda
-      MetricName: Errors
-      Dimensions: [{Name: FunctionName, Value: !Ref CaptureFunction}]
-      Statistic: Sum
-      Period: 300
-      EvaluationPeriods: 1
-      Threshold: 1
-      ComparisonOperator: GreaterThanOrEqualToThreshold
-      TreatMissingData: notBreaching
-      AlarmActions: [!Ref AlertsTopic]
-  WorkerErrorsAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Condition: IsAuthorizedDev
-    Properties:
-      AlarmDescription: Fallo del worker DEV; revisar reintentos y lotes pendientes.
-      Namespace: AWS/Lambda
-      MetricName: Errors
-      Dimensions: [{Name: FunctionName, Value: !Ref WorkerFunction}]
-      Statistic: Sum
-      Period: 300
-      EvaluationPeriods: 1
-      Threshold: 1
-      ComparisonOperator: GreaterThanOrEqualToThreshold
-      TreatMissingData: notBreaching
-      AlarmActions: [!Ref AlertsTopic]
-  WorkerMissingAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Condition: IsAuthorizedDev
-    Properties:
-      AlarmDescription: Worker DEV sin invocaciones durante diez minutos.
-      Namespace: AWS/Lambda
-      MetricName: Invocations
-      Dimensions: [{Name: FunctionName, Value: !Ref WorkerFunction}]
-      Statistic: Sum
-      Period: 600
-      EvaluationPeriods: 1
-      Threshold: 1
-      ComparisonOperator: LessThanThreshold
-      TreatMissingData: breaching
-      AlarmActions: [!Ref AlertsTopic]
-  ReviewAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Condition: IsAuthorizedDev
-    Properties:
-      AlarmDescription: Rendicion simulada DEV requiere revision; no inventar conciliacion.
-      Namespace: Indomito/DEV/Renditions
-      MetricName: ReviewRequired
-      Dimensions: [{Name: Stage, Value: dev}]
-      Statistic: Sum
-      Period: 300
-      EvaluationPeriods: 1
-      Threshold: 1
-      ComparisonOperator: GreaterThanOrEqualToThreshold
-      TreatMissingData: notBreaching
-      AlarmActions: [!Ref AlertsTopic]
-  RejectedAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Condition: IsAuthorizedDev
-    Properties:
-      AlarmDescription: Reporte rechazado por firma, formato, destinatario o conflicto DEV.
-      Namespace: Indomito/DEV/Renditions
-      MetricName: RejectedReports
-      Dimensions: [{Name: Stage, Value: dev}]
-      Statistic: Sum
-      Period: 300
-      EvaluationPeriods: 1
-      Threshold: 1
-      ComparisonOperator: GreaterThanOrEqualToThreshold
-      TreatMissingData: notBreaching
-      AlarmActions: [!Ref AlertsTopic]

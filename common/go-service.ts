@@ -113,9 +113,8 @@ function toLogicalId(functionName: string): string {
  * que hay que reponer al armar un rol propio por función.
  *
  * - Logs: acotados al log group de esa única función, no a los del stack completo.
- * - X-Ray: `Resource: '*'` es lo único que acepta la API de X-Ray, que no admite
- *   permisos a nivel de recurso. Se incluye porque `provider.tracing.lambda`
- *   está activo.
+ * - X-Ray: `Resource: '*'` es lo único que acepta la API de X-Ray. Solo se
+ *   agrega en producción, donde `provider.tracing.lambda` está activo.
  */
 function lambdaBaseStatements(service: string, functionName: string): IamStatement[] {
   // El nombre del log group replica el que arma Serverless: <servicio>-<stage>-<funcion>.
@@ -132,11 +131,13 @@ function lambdaBaseStatements(service: string, functionName: string): IamStateme
       Action: ['logs:CreateLogStream', 'logs:PutLogEvents'],
       Resource: { 'Fn::Sub': `${logGroupArn}:*` },
     },
-    {
-      Effect: 'Allow',
-      Action: ['xray:PutTraceSegments', 'xray:PutTelemetryRecords'],
-      Resource: '*',
-    },
+    ...(STAGE === 'prd'
+      ? [{
+          Effect: 'Allow' as const,
+          Action: ['xray:PutTraceSegments', 'xray:PutTelemetryRecords'],
+          Resource: '*',
+        }]
+      : []),
   ];
 }
 
@@ -185,7 +186,7 @@ function buildFunctionRole(functionName: string, statements: IamStatement[]): Cf
  *   en ese stack compartido, no aquí (API Gateway externo no permite
  *   configurarlos por servicio — ver EXTERNAL_HTTP_API_CORS_CONFIG /
  *   EXTERNAL_HTTP_API_AUTHORIZERS_CONFIG en la documentación de Serverless).
- * - X-Ray en Lambda.
+ * - X-Ray en Lambda solo en producción.
  * - Región: us-east-1 (Norte de Virginia).
  *
  * Permisos IAM:
@@ -318,10 +319,10 @@ export function buildGoServiceServerless(service: string, endpoints: GoHttpEndpo
       deploymentBucket: {
         name: DEPLOYMENT_BUCKET,
         // Poda los directorios de despliegues antiguos en cada deploy.
-        maxPreviousDeploymentArtifacts: 3,
+        maxPreviousDeploymentArtifacts: 1,
       },
       tracing: {
-        lambda: true,
+        lambda: STAGE === 'prd',
       },
       httpApi: {
         id: SHARED_HTTP_API_ID,

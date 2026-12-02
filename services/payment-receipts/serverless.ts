@@ -14,7 +14,7 @@ const configuration: AWS = {
   service: 'payment-receipts', frameworkVersion: '4.6.2',
   provider: {
     name: 'aws', runtime: 'provided.al2023', architecture: 'arm64', region: REGION, stage: STAGE,
-    deploymentBucket: { name: DEPLOYMENT_BUCKET }, memorySize: 128, timeout: 60, logRetentionInDays: 14,
+    deploymentBucket: { name: DEPLOYMENT_BUCKET, maxPreviousDeploymentArtifacts: 1 }, memorySize: 128, timeout: 60, logRetentionInDays: 14,
     environment: { APP_STAGE: STAGE, PAYMENTS_TABLE_NAME: tableName, RECEIPTS_BUCKET_NAME: bucketName, RECEIPT_VERIFICATION_URL: `https://${portalDomain}/verificar-comprobante` },
     iam: { role: { statements: [
       { Effect: 'Allow', Action: ['dynamodb:GetItem', 'dynamodb:UpdateItem'], Resource: tableArn, Condition: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['RECEIPT#*', 'JOB#*', 'TAX_REQUEST#*', 'TAX_PUBLIC#39#*', 'TAX_JOB#*'] } } },

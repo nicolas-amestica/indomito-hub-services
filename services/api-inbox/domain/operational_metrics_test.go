@@ -45,7 +45,7 @@ func (f *freeTierFake) GetFreeTierUsage(context.Context, *freetier.GetFreeTierUs
 	return &freetier.GetFreeTierUsageOutput{FreeTierUsages: []freetiertypes.FreeTierUsage{{Service: aws.String("AWS Lambda"), UsageType: aws.String("Request"), Unit: aws.String("Requests"), ActualUsageAmount: 700, ForecastedUsageAmount: 850, Limit: 1000}}}, nil
 }
 
-func TestOperationalMetricsAggregatesTokensAndCachesAWSForOneDay(t *testing.T) {
+func TestOperationalMetricsAggregatesTokensAndCachesAWSForSevenDays(t *testing.T) {
 	usage, err := attributevalue.MarshalMap(agentUsageRecord{Calls: 2, InputTokens: 100, OutputTokens: 20, ThoughtTokens: 5, TotalTokens: 125, UpdatedAt: "2026-10-27T12:00:00Z"})
 	if err != nil {
 		t.Fatal(err)
@@ -75,5 +75,13 @@ func TestOperationalMetricsAggregatesTokensAndCachesAWSForOneDay(t *testing.T) {
 	}
 	if second.AWS.Stale || cost.calls != 1 || free.calls != 1 {
 		t.Fatalf("expected cached AWS result, cost=%d free=%d", cost.calls, free.calls)
+	}
+	var cached awsOperationalCache
+	if err = attributevalue.UnmarshalMap(db.cache, &cached); err != nil {
+		t.Fatal(err)
+	}
+	expectedExpiry := service.now().Add(7 * 24 * time.Hour).Unix()
+	if cached.ExpiresAt != expectedExpiry {
+		t.Fatalf("cache expiry %d want %d", cached.ExpiresAt, expectedExpiry)
 	}
 }

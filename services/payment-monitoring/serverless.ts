@@ -43,7 +43,7 @@ if (STAGE === 'prd') {
   alarm('PaymentReconciliationDeadLetters', 'ApproximateNumberOfMessagesVisible', 'AWS/SQS', [{ Name: 'QueueName', Value: `\${cf:api-payment-${STAGE}.PaymentReconciliationDLQName}` }], 60);
   (resources.PaymentReconciliationDeadLetters as { Properties: Record<string, unknown> }).Properties.AlarmDescription = 'Conciliación de cuotas detenida. Revisar logs del consumidor y recuperar la DLQ después de corregir la causa. No liberar pagos ambiguos.';
 }
-const productionAlarmIds = new Set(['ReceiverErrors', 'WorkerErrors', 'MonitorNotHealthy', 'EmailDeadLetters', 'PaymentReconciliationDeadLetters', 'CheckoutRecoveryRequired', 'ProviderRecoveryRequired']);
+const productionAlarmIds = new Set(['ReceiverErrors', 'WorkerErrors', 'MonitorNotHealthy', 'CheckoutRecoveryRequired', 'ProviderRecoveryRequired']);
 for (const [id, resource] of Object.entries(resources)) {
   if ((resource as { Type?: string }).Type === 'AWS::CloudWatch::Alarm' && (STAGE !== 'prd' || !productionAlarmIds.has(id))) {
     delete resources[id];
@@ -54,9 +54,24 @@ const configuration: AWS = {
   service: 'payment-monitoring', frameworkVersion: '4',
   provider: {
     name: 'aws', runtime: 'provided.al2023', architecture: 'arm64', stage: STAGE, region: REGION,
-    deploymentBucket: { name: DEPLOYMENT_BUCKET }, timeout: 180, memorySize: 256, logRetentionInDays: 30,
-    environment: { APP_STAGE: STAGE, PAYMENTS_TABLE_NAME: tableName, ALARM_TOPIC_ARN: topic,
-      ...(STAGE === 'prd' ? {RECEIVED_DTE_DLQ_URL:`\${cf:api-payment-${STAGE}.ReceivedDteDLQUrl}`} : {}),
+    deploymentBucket: { name: DEPLOYMENT_BUCKET, maxPreviousDeploymentArtifacts: 1 }, timeout: 180, memorySize: 256, logRetentionInDays: 30,
+    environment: {
+      APP_STAGE: STAGE,
+      PAYMENTS_TABLE_NAME: tableName,
+      ALARM_TOPIC_ARN: topic,
+      ...(STAGE === 'prd' ? {
+        MONITORED_DLQ_URLS: {
+          'Fn::Join': [',', [
+            `\${cf:api-payment-${STAGE}.ReceivedDteDLQUrl}`,
+            `\${cf:api-payment-${STAGE}.PaymentReconciliationDLQUrl}`,
+            `\${cf:api-inbox-${STAGE}.InboxInboundDeadLetterQueueUrl}`,
+            `\${cf:api-inbox-${STAGE}.InboxWorkflowDeadLetterQueueUrl}`,
+            `\${cf:api-inbox-${STAGE}.InboxRealtimeDeadLetterQueueUrl}`,
+            `\${cf:api-inbox-${STAGE}.InboxAgentDeadLetterQueueUrl}`,
+            { Ref: 'AlertDeliveryFailures' },
+          ]],
+        } as unknown as string,
+      } : {}),
     },
     iam: { role: { statements: [
       { Effect: 'Allow', Action: ['ssm:GetParameter'], Resource: ['receipt-smtp', 'khipu/renditions/monitoring-config'].map(suffix => ({ 'Fn::Sub': `arn:\${AWS::Partition}:ssm:\${AWS::Region}:\${AWS::AccountId}:parameter/indomito/${STAGE}/payments/${suffix}` })) },
@@ -65,7 +80,15 @@ const configuration: AWS = {
       { Effect: 'Allow', Action: ['sqs:SendMessage'], Resource: { 'Fn::GetAtt': ['AlertDeliveryFailures', 'Arn'] } },
       ...(STAGE === 'prd' ? [
         {Effect:'Allow' as const,Action:['dynamodb:GetItem'],Resource:tableArn,Condition:{'ForAllValues:StringEquals':{'dynamodb:LeadingKeys':['DTE_INBOX#SYNC']}}},
-        {Effect:'Allow' as const,Action:['sqs:GetQueueAttributes'],Resource:`\${cf:api-payment-${STAGE}.ReceivedDteDLQArn}`},
+        {Effect:'Allow' as const,Action:['sqs:GetQueueAttributes'],Resource:[
+          `\${cf:api-payment-${STAGE}.ReceivedDteDLQArn}`,
+          `\${cf:api-payment-${STAGE}.PaymentReconciliationDLQArn}`,
+          `\${cf:api-inbox-${STAGE}.InboxInboundDeadLetterQueueArn}`,
+          `\${cf:api-inbox-${STAGE}.InboxWorkflowDeadLetterQueueArn}`,
+          `\${cf:api-inbox-${STAGE}.InboxRealtimeDeadLetterQueueArn}`,
+          `\${cf:api-inbox-${STAGE}.InboxAgentDeadLetterQueueArn}`,
+          {'Fn::GetAtt':['AlertDeliveryFailures','Arn']},
+        ]},
         {Effect:'Allow' as const,Action:['cloudwatch:GetMetricStatistics'],Resource:'*'},
       ] : []),
     ] } },

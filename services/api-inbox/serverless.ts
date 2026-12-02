@@ -331,7 +331,7 @@ const endpoints: GoHttpEndpoint[] = [
     memorySize: 256,
     timeout: 30,
     description: "Materializa mensajes Meta verificados en Inbox",
-    events: [{ sqs: { arn: { "Fn::GetAtt": ["InboxInboundQueue", "Arn"] }, batchSize: 5, functionResponseType: "ReportBatchItemFailures" } }],
+    events: [{ sqs: { arn: { "Fn::GetAtt": ["InboxInboundQueue", "Arn"] }, batchSize: 5, functionResponseType: "ReportBatchItemFailures", enabled: STAGE === "prd" } }],
     policies: [
       dynamodbCrudPolicy(TABLE_ARN),
       s3ObjectPolicy(INBOX_BUCKET_OBJECTS_ARN),
@@ -345,7 +345,7 @@ const endpoints: GoHttpEndpoint[] = [
     timeout: 180,
     description: "Procesa el agente Gemini, audio y controles de frecuencia de Inbox",
     env: { CONFIGURATIONS_TABLE_NAME },
-    events: [{ sqs: { arn: { "Fn::GetAtt": ["InboxAgentQueue", "Arn"] }, batchSize: 1, functionResponseType: "ReportBatchItemFailures" } }],
+    events: [{ sqs: { arn: { "Fn::GetAtt": ["InboxAgentQueue", "Arn"] }, batchSize: 1, functionResponseType: "ReportBatchItemFailures", enabled: STAGE === "prd" } }],
     policies: [
       { Effect: "Allow", Action: ["dynamodb:GetItem"], Resource: CONFIGURATIONS_TABLE_ARN,
         Condition: { "ForAllValues:StringEquals": { "dynamodb:LeadingKeys": ["CONFIGURATION"] } } },
@@ -376,7 +376,7 @@ const endpoints: GoHttpEndpoint[] = [
     timeout: 30,
     description: "Publica eventos Inbox a suscriptores WebSocket activos",
     env: { INBOX_WEBSOCKET_MANAGEMENT_ENDPOINT },
-    events: [{ sqs: { arn: { "Fn::GetAtt": ["InboxRealtimeQueue", "Arn"] }, batchSize: 5, functionResponseType: "ReportBatchItemFailures" } }],
+    events: [{ sqs: { arn: { "Fn::GetAtt": ["InboxRealtimeQueue", "Arn"] }, batchSize: 5, functionResponseType: "ReportBatchItemFailures", enabled: STAGE === "prd" } }],
     policies: [
       dynamodbCrudPolicy(TABLE_ARN),
       { Effect: "Allow", Action: ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility"], Resource: { "Fn::GetAtt": ["InboxRealtimeQueue", "Arn"] } as unknown as string },
@@ -388,7 +388,7 @@ const endpoints: GoHttpEndpoint[] = [
     memorySize: 512,
     timeout: 900,
     description: "Aplica operaciones masivas Inbox sobre un cutoff consistente",
-    events: [{ sqs: { arn: { "Fn::GetAtt": ["InboxWorkflowQueue", "Arn"] }, batchSize: 1, functionResponseType: "ReportBatchItemFailures" } }],
+    events: [{ sqs: { arn: { "Fn::GetAtt": ["InboxWorkflowQueue", "Arn"] }, batchSize: 1, functionResponseType: "ReportBatchItemFailures", enabled: false } }],
     policies: [
       dynamodbCrudPolicy(TABLE_ARN),
       { Effect: "Allow", Action: ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility"], Resource: { "Fn::GetAtt": ["InboxWorkflowQueue", "Arn"] } as unknown as string },
@@ -719,15 +719,19 @@ serverlessConfiguration.resources = {
     InboxWorkflowQueueUrl: { Value: { Ref: "InboxWorkflowQueue" } },
     InboxRealtimeQueueUrl: { Value: { Ref: "InboxRealtimeQueue" } },
     InboxAgentQueueUrl: { Value: { Ref: "InboxAgentQueue" } },
+    InboxInboundDeadLetterQueueUrl: { Value: { Ref: "InboxInboundDeadLetterQueue" } },
+    InboxInboundDeadLetterQueueArn: { Value: { "Fn::GetAtt": ["InboxInboundDeadLetterQueue", "Arn"] } },
+    InboxWorkflowDeadLetterQueueUrl: { Value: { Ref: "InboxWorkflowDeadLetterQueue" } },
+    InboxWorkflowDeadLetterQueueArn: { Value: { "Fn::GetAtt": ["InboxWorkflowDeadLetterQueue", "Arn"] } },
+    InboxRealtimeDeadLetterQueueUrl: { Value: { Ref: "InboxRealtimeDeadLetterQueue" } },
+    InboxRealtimeDeadLetterQueueArn: { Value: { "Fn::GetAtt": ["InboxRealtimeDeadLetterQueue", "Arn"] } },
+    InboxAgentDeadLetterQueueUrl: { Value: { Ref: "InboxAgentDeadLetterQueue" } },
+    InboxAgentDeadLetterQueueArn: { Value: { "Fn::GetAtt": ["InboxAgentDeadLetterQueue", "Arn"] } },
     InboxOperationalAlertsTopicArn: { Value: INBOX_OPERATIONAL_ALERTS_TOPIC },
   },
 };
 
 const productionAlarmIds = new Set([
-  "InboxWorkflowDlqAlarm",
-  "InboxAgentDlqAlarm",
-  "InboxInboundDlqAlarm",
-  "InboxRealtimeDlqAlarm",
   "InboxWebhookErrorsAlarm",
   "InboxOutboundSendErrorsAlarm",
 ]);

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -19,6 +20,7 @@ type receivedHealth struct {
 	LastSuccess       string
 	Errors, Throttles float64
 	DeadLetters       int64
+	DeadLetterQueues  []string
 }
 type receivedProbe interface {
 	Read(context.Context, time.Time) (receivedHealth, error)
@@ -30,10 +32,11 @@ type queueAPI interface {
 	GetQueueAttributes(context.Context, *sqs.GetQueueAttributesInput, ...func(*sqs.Options)) (*sqs.GetQueueAttributesOutput, error)
 }
 type receivedAWSProbe struct {
-	db                     dynamoAPI
-	metrics                metricAPI
-	queue                  queueAPI
-	table, queueURL, stage string
+	db           dynamoAPI
+	metrics      metricAPI
+	queue        queueAPI
+	table, stage string
+	queueURLs    []string
 }
 
 func (p receivedAWSProbe) Read(ctx context.Context, now time.Time) (receivedHealth, error) {
@@ -63,16 +66,24 @@ func (p receivedAWSProbe) Read(ctx context.Context, now time.Time) (receivedHeal
 			*metric.value += aws.ToFloat64(point.Sum)
 		}
 	}
-	queue, err := p.queue.GetQueueAttributes(ctx, &sqs.GetQueueAttributesInput{QueueUrl: &p.queueURL, AttributeNames: []sqstypes.QueueAttributeName{sqstypes.QueueAttributeNameApproximateNumberOfMessages, sqstypes.QueueAttributeNameApproximateNumberOfMessagesNotVisible}})
-	if err != nil || queue == nil {
-		return result, errors.New("DTE_MONITOR_QUEUE_FAILED")
-	}
-	for _, name := range []string{"ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible"} {
-		count, e := strconv.ParseInt(queue.Attributes[name], 10, 64)
-		if e != nil || count < 0 {
-			return result, errors.New("DTE_MONITOR_QUEUE_INVALID")
+	for _, queueURL := range p.queueURLs {
+		queue, queueErr := p.queue.GetQueueAttributes(ctx, &sqs.GetQueueAttributesInput{QueueUrl: &queueURL, AttributeNames: []sqstypes.QueueAttributeName{sqstypes.QueueAttributeNameApproximateNumberOfMessages, sqstypes.QueueAttributeNameApproximateNumberOfMessagesNotVisible}})
+		if queueErr != nil || queue == nil {
+			return result, errors.New("DTE_MONITOR_QUEUE_FAILED")
 		}
-		result.DeadLetters += count
+		var queueDeadLetters int64
+		for _, name := range []string{"ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible"} {
+			count, parseErr := strconv.ParseInt(queue.Attributes[name], 10, 64)
+			if parseErr != nil || count < 0 {
+				return result, errors.New("DTE_MONITOR_QUEUE_INVALID")
+			}
+			queueDeadLetters += count
+		}
+		result.DeadLetters += queueDeadLetters
+		if queueDeadLetters > 0 {
+			parts := strings.Split(queueURL, "/")
+			result.DeadLetterQueues = append(result.DeadLetterQueues, parts[len(parts)-1])
+		}
 	}
 	return result, nil
 }
@@ -87,7 +98,11 @@ func receivedFindings(health receivedHealth, now time.Time) []finding {
 		findings = append(findings, finding{"DTE_ERRORS", "received", "DTE recibidos: hubo errores o límites de concurrencia durante los últimos 20 minutos. Revisar logs antes de reintentar."})
 	}
 	if health.DeadLetters > 0 {
-		findings = append(findings, finding{"DTE_DLQ", "received", "DTE recibidos: hay solicitudes en la cola de errores. Corregir la causa y revisar su resultado antes de recuperarlas; no borrar los originales."})
+		queues := strings.Join(health.DeadLetterQueues, ", ")
+		if queues == "" {
+			queues = "cola no identificada"
+		}
+		findings = append(findings, finding{"DTE_DLQ", "received", "Hay mensajes en colas de errores: " + queues + ". Corregir la causa y revisar su resultado antes de recuperarlos; no borrar los originales."})
 	}
 	return findings
 }

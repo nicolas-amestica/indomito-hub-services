@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	operationalMetricsCacheDuration = 24 * time.Hour
+	operationalMetricsCacheDuration = 7 * 24 * time.Hour
 	operationalMetricsCacheSortKey  = "AWS_CONSOLIDATED_V2"
 )
 

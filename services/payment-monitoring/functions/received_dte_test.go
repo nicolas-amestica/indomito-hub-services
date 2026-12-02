@@ -67,7 +67,7 @@ func TestReceivedDTEReadsExistingMetricsStateAndDLQ(t *testing.T) {
 		metricFail, queueFail bool
 	}{{"healthy reads", false, false}, {"metric error", true, false}, {"queue error", false, true}} {
 		t.Run(tc.name, func(t *testing.T) {
-			probe := receivedAWSProbe{db: &mockDynamo{t: t, item: row}, metrics: metricFixture{t: t, fail: tc.metricFail}, queue: queueFixture{fail: tc.queueFail}, table: "table", queueURL: "queue", stage: "prd"}
+			probe := receivedAWSProbe{db: &mockDynamo{t: t, item: row}, metrics: metricFixture{t: t, fail: tc.metricFail}, queue: queueFixture{fail: tc.queueFail}, table: "table", queueURLs: []string{"https://sqs.us-east-1.amazonaws.com/123/received-dte-dlq"}, stage: "prd"}
 			health, err := probe.Read(context.Background(), testNow)
 			if tc.metricFail || tc.queueFail {
 				if err == nil || strings.Contains(err.Error(), "sensitive") {
