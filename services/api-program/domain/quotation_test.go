@@ -313,9 +313,13 @@ func TestFavoriteItemRoundTrip(t *testing.T) {
 	createdAt := time.Date(2026, 3, 14, 9, 30, 0, 0, time.UTC)
 	updatedAt := createdAt.Add(time.Hour)
 
+	content := sampleContent()
+	content.Pricing.KhipuRate = 0.69
+	content.Totals = &program.ProgramTotals{KhipuCommissionCLP: 828, TotalCLP: 100828}
+
 	item, err := NewFavoriteItem(
 		FavoriteKey{UserID: "u1", Scope: ScopeProgram, ID: ulidA},
-		"Cuarto medio A", sampleContent(), createdAt, updatedAt,
+		"Cuarto medio A", content, createdAt, updatedAt,
 	)
 	if err != nil {
 		t.Fatalf("NewFavoriteItem() error = %v", err)

@@ -41,10 +41,11 @@ type ScheduleContent struct {
 // incluye ExchangeSnapshot: al cargar el favorito se usa la tasa vigente, no
 // una tasa histórica guardada (Requirements 11.10, 11.17, 17.6).
 type PricingContent struct {
-	UsdIncreaseCLP int64 `dynamodbav:"usdIncreaseCLP" json:"usdIncreaseCLP" validate:"min=0,max=200"`
-	BrlIncreaseCLP int64 `dynamodbav:"brlIncreaseCLP" json:"brlIncreaseCLP" validate:"min=0,max=40"`
-	UtilityRate    int   `dynamodbav:"utilityRate"    json:"utilityRate"    validate:"min=0,max=100"`
-	RechargeRate   int   `dynamodbav:"rechargeRate"   json:"rechargeRate"   validate:"min=0,max=100"`
+	UsdIncreaseCLP int64   `dynamodbav:"usdIncreaseCLP" json:"usdIncreaseCLP" validate:"min=0,max=200"`
+	BrlIncreaseCLP int64   `dynamodbav:"brlIncreaseCLP" json:"brlIncreaseCLP" validate:"min=0,max=40"`
+	UtilityRate    int     `dynamodbav:"utilityRate"    json:"utilityRate"    validate:"min=0,max=100"`
+	RechargeRate   int     `dynamodbav:"rechargeRate"   json:"rechargeRate"   validate:"min=0,max=100"`
+	KhipuRate      float64 `dynamodbav:"khipuRate,omitempty" json:"khipuRate,omitempty" validate:"min=0,max=84.03"`
 }
 
 // CrewMember es un tripulante del programa. Sin montos derivados: el backend
@@ -81,4 +82,5 @@ type ProgramTotals struct {
 	RechargeCLP                   int64   `dynamodbav:"rechargeCLP"                      json:"rechargeCLP"`
 	TotalCLP                      int64   `dynamodbav:"totalCLP"                         json:"totalCLP"`
 	TotalPerPassengerCLP          int64   `dynamodbav:"totalPerPassengerCLP"             json:"totalPerPassengerCLP"`
+	KhipuCommissionCLP            int64   `dynamodbav:"khipuCommissionCLP,omitempty" json:"khipuCommissionCLP,omitempty"`
 }
