@@ -317,6 +317,9 @@ func (a TaxDocumentsApp) list(ctx context.Context, req events.APIGatewayV2HTTPRe
 		return adminFailure(req, 503, "PAYMENT_SERVICE_UNAVAILABLE")
 	}
 	status, queuePK := strings.ToUpper(req.QueryStringParameters["status"]), "TAX_QUEUE#PENDING"
+	if status == "ALL" {
+		return a.listCombined(ctx, req, db)
+	}
 	if status == "RECORDED" {
 		queuePK = "TAX_QUEUE#RECORDED"
 	} else if status != "" && status != "PENDING" {
