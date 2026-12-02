@@ -43,8 +43,9 @@
 
 - Auth: JWT propio HMAC-SHA256, validado por el Lambda Authorizer del repo `authorizer` (stack `iam-auth-{stage}`) en el API Gateway compartido. Un solo punto de autorización: también valida las sesiones opacas de lectura temporal de Inbox; los microservicios consumen su contexto y no validan tokens de sesión por su cuenta
 - Azure EntraID: el codigo existe en el authorizer pero esta **deshabilitado** (`azureEnabled: false`). El proyecto no usa Azure como proveedor de identidad
-- Credenciales: AWS Secrets Manager / SSM Parameter Store, nunca hardcodeadas
-- **Variables de entorno**: unicamente via AWS SSM Parameter Store tipo **SecureString**. Prohibido usar variables de entorno planas (no encriptadas), archivos `.env` en producción, u otro servicio distinto de SSM SecureString para este fin.
+- Credenciales y secretos: únicamente AWS SSM Parameter Store tipo **SecureString**, nunca hardcodeados. AWS Secrets Manager está prohibido para evitar costos fijos o adicionales.
+- **Variables de entorno**: únicamente vía AWS SSM Parameter Store tipo **SecureString**. Prohibido usar variables de entorno planas (no encriptadas), archivos `.env` en producción u otro servicio distinto de SSM SecureString para este fin.
+- **AWS KMS**: está prohibido crear o usar claves KMS administradas por el cliente. Todo `SecureString` debe omitir un `KeyId` personalizado y usar la clave administrada por AWS `alias/aws/ssm`. Las claves administradas por AWS que SSM, Lambda, ACM u otros servicios crean y usan de forma implícita son inevitables, no se administran desde el proyecto y no deben reemplazarse ni eliminarse.
 - IDs: ULIDs
 - Configuraciones dinámicas: en BD (DynamoDB), no hardcodeadas en frontend
 - Email: SMTP desde Go con `github.com/wneessen/go-mail` en el backend Hub (no SES). TLS obligatorio, certificados verificados y credenciales en SSM SecureString. No incorporar un runtime Node solo para enviar correos; esta regla no exige migrar los sistemas legacy.
@@ -52,6 +53,8 @@
 ## Infraestructura AWS — Reglas No Negociables
 
 - **Free Tier**: al diseñar o agregar cualquier recurso AWS, siempre priorizar las opciones dentro del Free Tier (tipos de instancia, tiers de servicio, límites de uso incluidos). Evaluar el costo antes de proponer un recurso nuevo.
+- **AWS WAF**: está estrictamente prohibido crear, desplegar, asociar o reactivar AWS WAF en cualquier cuenta o ambiente del proyecto. La protección debe implementarse con controles sin costo fijo en CloudFront, API Gateway, el Lambda Authorizer y la aplicación.
+- **AWS KMS**: está estrictamente prohibido crear o usar claves KMS administradas por el cliente. Los secretos deben almacenarse en SSM Parameter Store tipo `SecureString` usando `alias/aws/ssm`, sin indicar un `KeyId` personalizado. Esta prohibición no incluye las claves administradas por AWS que sus servicios usan implícitamente y que la cuenta no puede eliminar.
 - **DynamoDB**: **estrictamente prohibido usar el operador `Scan`** bajo cualquier circunstancia, en cualquier ambiente. Usar siempre `Query` apoyado en la partition key/sort key o en un GSI/LSI diseñado para el patrón de acceso. Si no existe un índice que soporte la consulta necesaria, diseñar el índice antes de escribir la consulta — nunca recurrir a `Scan` como solución temporal.
 
 ## Arquitectura Frontend — Features Angular
@@ -110,7 +113,7 @@ tipo(scope): descripcion breve en espanol sin tildes
 
 | Repo           | Scopes                                                                                   |
 | -------------- | ---------------------------------------------------------------------------------------- |
-| infrastructure | `ddb`, `s3`, `ssm`, `cdn`, `waf`, `iot`, `api-gateway`, `config`, `deps`                |
+| infrastructure | `ddb`, `s3`, `ssm`, `cdn`, `iot`, `api-gateway`, `config`, `deps`                       |
 | app-ngx-hub    | `core`, `app-auth`, `accounting`, `analytics`, `assign-installment`, `shared`, `client`, `configuration`, `documents`, `help`, `home`, `inbox`, `informative-media`, `layout`, `meet`, `passenger`, `payment`, `payment-history`, `profile`, `program`, `ticket`, `tools` |
 | app-ngx-pay    | `core`, `shared`, `payment`, `receipt`, `configuration`, `tools` |
 | app-ngx-web    | `core`, `shared`, `home`, `programs`, `services`, `about`, `contact`, `gallery`, `layout`, `seo`, `tools` |
