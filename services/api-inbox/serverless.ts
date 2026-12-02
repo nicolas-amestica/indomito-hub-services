@@ -388,7 +388,7 @@ const endpoints: GoHttpEndpoint[] = [
     memorySize: 512,
     timeout: 900,
     description: "Aplica operaciones masivas Inbox sobre un cutoff consistente",
-    events: [{ sqs: { arn: { "Fn::GetAtt": ["InboxWorkflowQueue", "Arn"] }, batchSize: 1, functionResponseType: "ReportBatchItemFailures", enabled: false } }],
+    events: [{ sqs: { arn: { "Fn::GetAtt": ["InboxWorkflowQueue", "Arn"] }, batchSize: 1, functionResponseType: "ReportBatchItemFailures", enabled: STAGE === "prd" } }],
     policies: [
       dynamodbCrudPolicy(TABLE_ARN),
       { Effect: "Allow", Action: ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility"], Resource: { "Fn::GetAtt": ["InboxWorkflowQueue", "Arn"] } as unknown as string },
