@@ -4,11 +4,8 @@ Microservicios serverless en Go desplegados en AWS Lambda (ARM64), con
 Serverless Framework v4. Paradigma **endpoint-per-function**: cada endpoint
 HTTP compila a su propio binario y su propia función Lambda.
 
-> **Estado actual**: `services/` está vacío. Los endpoints de prueba
-> (`api-auth` con `hello-world-v1`, e `iam-auth` como Lambda Authorizer) se
-> eliminaron el 2026-08-31 para construir los endpoints reales desde cero.
-> La infraestructura compartida (Gateway, dominio, DNS) sigue desplegada y
-> lista — ver [Crear un servicio nuevo](#crear-un-servicio-nuevo).
+> `services/` contiene los microservicios del backend. Para incorporar otro,
+> consulta [Crear un servicio nuevo](#crear-un-servicio-nuevo).
 
 ## Stack
 
@@ -42,6 +39,20 @@ HTTP compila a su propio binario y su propia función Lambda.
 ├── go.work             — Workspace Go (declarar aqui cada servicio nuevo)
 └── Makefile            — Comandos de desarrollo y despliegue
 ```
+
+## Inventario OpenAPI
+
+La tabla incluye únicamente los servicios que versionan fragmentos OpenAPI
+en `services/`.
+
+| Servicio | Fragmento OpenAPI |
+| --- | --- |
+| Analytics | [openapi.fragment.json](services/api-analytics/openapi.fragment.json) |
+| Inbox | [openapi.fragment.json](services/api-inbox/openapi.fragment.json) |
+| Payment | [openapi.fragment.json](services/api-payment/openapi.fragment.json) |
+
+La [prueba Go de contrato HTTP de Inbox](services/api-inbox/functions/openapi_contract_test.go)
+compara los métodos y las rutas del fragmento con las rutas implementadas.
 
 ## Requisitos
 
