@@ -184,7 +184,7 @@ func updateFavorite(
 		},
 		ExpressionAttributeValues: values,
 		UpdateExpression:          aws.String("SET #name = :name, #content = :content, #updatedAt = :updatedAt"),
-		ConditionExpression:       aws.String("attribute_exists(pk) AND attribute_exists(sk)"),
+		ConditionExpression:       aws.String("attribute_exists(pk) AND attribute_exists(sk) AND attribute_not_exists(deletedAt)"),
 		ReturnValues:              types.ReturnValueAllNew,
 	})
 	if err != nil {

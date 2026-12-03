@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-lambda-go/events"
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
@@ -47,6 +48,7 @@ const (
 type queryCall struct {
 	tableName              string
 	keyConditionExpression string
+	filterExpression       string
 	attributeValues        map[string]types.AttributeValue
 	scanIndexForward       *bool
 	exclusiveStartKey      map[string]types.AttributeValue
@@ -86,6 +88,7 @@ func (f *fakeDDB) Query(
 
 	call := queryCall{
 		scanIndexForward:  params.ScanIndexForward,
+		filterExpression:  aws.ToString(params.FilterExpression),
 		exclusiveStartKey: params.ExclusiveStartKey,
 		attributeValues:   params.ExpressionAttributeValues,
 	}
@@ -302,6 +305,9 @@ func TestListaFavoritosDelUsuarioDelContexto(t *testing.T) {
 	}
 
 	call := ddb.calls[0]
+	if call.filterExpression != "attribute_not_exists(deletedAt)" {
+		t.Errorf("FilterExpression = %q", call.filterExpression)
+	}
 
 	if call.tableName != testTableName {
 		t.Errorf("TableName = %q, se esperaba %q", call.tableName, testTableName)
@@ -768,4 +774,39 @@ func equalStrings(got, want []string) bool {
 	}
 
 	return true
+}
+
+func TestSharedFavoritesIncludeOtherCreator(t *testing.T) {
+	user := func(id, email string) map[string]types.AttributeValue {
+		return map[string]types.AttributeValue{
+			"id":    &types.AttributeValueMemberS{Value: id},
+			"email": &types.AttributeValueMemberS{Value: email},
+		}
+	}
+	ddb := &fakeDDB{t: t, pages: []*dynamodb.QueryOutput{
+		page(user(contextUserID, "propia@example.com"), user(impostorUserID, "equipo@example.com")),
+		page(favoriteItem(t, contextUserID, oldestFavoriteID, "Propia")),
+		page(favoriteItem(t, impostorUserID, newestFavoriteID, "Compartida")),
+	}}
+	app := newApp(ddb)
+	app.Config.UsersTableName = "users"
+	log, _ := newTestLogger()
+	req := request(string(domain.ScopeProgram))
+	req.QueryStringParameters["view"] = "shared"
+
+	res, err := handle(context.Background(), app, log, req)
+	if err != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("respuesta compartida = %d / %v / %s", res.StatusCode, err, res.Body)
+	}
+	var body struct{ Data []domain.FavoriteSummary }
+	if err := json.Unmarshal([]byte(res.Body), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Data) != 2 ||
+		body.Data[0].ID != newestFavoriteID ||
+		body.Data[0].CreatorEmail != "equipo@example.com" ||
+		body.Data[0].SharedOwnerID != impostorUserID ||
+		body.Data[1].SharedOwnerID != "" {
+		t.Fatalf("listado compartido incorrecto: %+v", body.Data)
+	}
 }

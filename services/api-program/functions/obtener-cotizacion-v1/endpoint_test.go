@@ -7,6 +7,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
 	"ind-hub-api-gox-sls-pri-gh/services/api-program/domain"
 )
@@ -56,6 +57,10 @@ func TestGetQuotationReturnsCompleteFavorite(t *testing.T) {
 	}
 	if favorite.ID != quotationID || favorite.Name != "Brasil 2027" {
 		t.Fatalf("favorito inesperado: %#v", favorite)
+	}
+	raw["deletedAt"] = &types.AttributeValueMemberS{Value: createdAt.Format(time.RFC3339Nano)}
+	if _, err := getQuotation(context.Background(), &fakeDDB{output: &dynamodb.GetItemOutput{Item: raw}}, "programs", userID, quotationID); err == nil {
+		t.Fatal("una cotización eliminada no debe poder consultarse")
 	}
 }
 

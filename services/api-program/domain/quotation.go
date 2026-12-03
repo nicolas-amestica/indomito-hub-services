@@ -52,6 +52,7 @@ type FavoriteContent struct {
 // identificador y el scope no son atributos del ítem sino componentes de su
 // clave de ordenamiento, y el usuario dueño es su clave de partición.
 type Favorite struct {
+	CreatorEmail string `json:"creatorEmail,omitempty"`
 	// ID es el identificador del favorito, derivado de la clave de
 	// ordenamiento con [ParseFavoriteSK].
 	ID string `json:"id"`
@@ -76,12 +77,14 @@ type Favorite struct {
 // FavoriteSummary contiene los datos necesarios para listar una cotización y
 // presentar su duración y cantidades sin pedir cada favorito por separado.
 type FavoriteSummary struct {
-	ID        string                  `json:"id"`
-	Name      string                  `json:"name"`
-	Scope     Scope                   `json:"scope"`
-	Schedule  program.ScheduleContent `json:"schedule"`
-	CreatedAt time.Time               `json:"createdAt"`
-	UpdatedAt time.Time               `json:"updatedAt"`
+	CreatorEmail  string                  `json:"creatorEmail,omitempty"`
+	SharedOwnerID string                  `json:"sharedOwnerId,omitempty"`
+	ID            string                  `json:"id"`
+	Name          string                  `json:"name"`
+	Scope         Scope                   `json:"scope"`
+	Schedule      program.ScheduleContent `json:"schedule"`
+	CreatedAt     time.Time               `json:"createdAt"`
+	UpdatedAt     time.Time               `json:"updatedAt"`
 }
 
 // FavoriteItem es la representación en DynamoDB de un favorito:

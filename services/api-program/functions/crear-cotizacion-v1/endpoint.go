@@ -116,6 +116,9 @@ func handle(
 
 	log.Info("favoriteCreated", zap.String("favoriteId", favorite.ID))
 
+	if identity, err := lambdautil.IdentityFromContext(req); err == nil {
+		favorite.CreatorEmail = identity.Email
+	}
 	return lambdautil.SuccessResponse(http.StatusCreated, favorite)
 }
 

@@ -1,41 +1,6 @@
-// Package listarfavoritosv1 implementa `GET /favoritos?scope=programa`: el
-// listado de los favoritos del usuario autenticado en un scope, del más
-// reciente al más antiguo (Requirement 11.5).
-//
-// # De dónde sale el usuario
-//
-// De `requestContext.authorizer.lambda`, vía
-// [lambdautil.UserIDFromContext], y de ningún otro lugar (Requirement 19.8).
-// Ese identificador es la clave de partición de la tabla, así que *es* el
-// aislamiento entre usuarios: si se pudiera elegir desde la petición, cambiar
-// un valor en el cuerpo alcanzaría para leer los favoritos de otra persona.
-//
-// El handler no compara la identidad del contexto con una recibida ni elige
-// entre las dos: solo lee del contexto. Un `userId` que llegue en el cuerpo, en
-// un parámetro de consulta o en una cabecera se descarta antes de tocar la
-// tabla y se registra en `warn`. La advertencia importa porque el caso tiene
-// dos explicaciones y las dos conviene verlas en el log: un intento de
-// suplantación, o un cliente mal escrito que cree estar filtrando por usuario y
-// en realidad recibe lo que le corresponde por otra vía.
-//
-// # De dónde sale el orden
-//
-// De la clave de ordenamiento, con `ScanIndexForward: false`. El identificador
-// de un favorito es un ULID y lleva el instante de creación en sus primeros 48
-// bits, así que recorrer `sk` hacia atrás *es* recorrer la fecha de creación
-// hacia atrás. Por eso no hay índice adicional y **el handler no ordena nada**:
-// una llamada a sort.Slice acá sería trabajo redundante que además taparía el
-// día en que la clave dejara de ordenar como se espera.
-//
-// # Por qué el scope se valida antes de consultar
-//
-// [domain.Scope.SKPrefix] devuelve cadena vacía para un scope desconocido, y
-// `begins_with(sk, "")` es verdadero para todo ítem: una consulta con un scope
-// no validado devolvería la partición completa del usuario en vez de una
-// colección. Hoy eso serían favoritos de programa entregados bajo otro nombre;
-// el día que la tabla aloje una segunda colección serían ítems de una feature
-// distinta. El scope se valida con [domain.Scope.Valid] y la petición se
-// rechaza antes de armar el Query.
+// Package listarcotizacionesv1 lista las cotizaciones propias o, con
+// view=shared, las de los creadores registrados en el directorio de usuarios.
+// Ambas vistas requieren identidad y un scope válido.
 package listarcotizacionesv1
 
 import (
@@ -167,6 +132,15 @@ func handle(
 		return lambdautil.ErrorResponse(req, err)
 	}
 
+	if req.QueryStringParameters["view"] == "shared" {
+		favorites, err := sharedFavorites(ctx, app, log, userID, scope)
+		if err != nil {
+			logger.WarnOrError(log, err, "sharedFavoritesFailed")
+			return lambdautil.ErrorResponse(req, err)
+		}
+		return lambdautil.SuccessResponse(http.StatusOK, favorites)
+	}
+
 	partitionKey, err := userPartitionKey(userID)
 	if err != nil {
 		logger.WarnOrError(log, err, "listFavoritesRejected")
@@ -270,6 +244,8 @@ func queryFavorites(
 ) ([]map[string]types.AttributeValue, error) {
 	input := &dynamodb.QueryInput{
 		TableName:              aws.String(tableName),
+		ConsistentRead:         aws.Bool(true),
+		FilterExpression:       aws.String("attribute_not_exists(deletedAt)"),
 		KeyConditionExpression: aws.String("#pk = :pk AND begins_with(#sk, :skPrefix)"),
 		// pk y sk se pasan como nombres de expresión por prolijidad: no son
 		// palabras reservadas de DynamoDB, pero la expresión queda legible y

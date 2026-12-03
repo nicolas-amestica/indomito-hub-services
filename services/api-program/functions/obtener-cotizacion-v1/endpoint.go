@@ -59,7 +59,14 @@ func handle(ctx context.Context, app *functions.App, log *zap.Logger, req events
 		return lambdautil.ErrorResponse(req, validationErr)
 	}
 
-	quotation, err := getQuotation(ctx, app.DDB, app.Config.ProgramsTableName, userID, quotationID)
+	ownerID := userID
+	if sharedOwnerID := req.QueryStringParameters["sharedOwnerId"]; sharedOwnerID != "" {
+		if strings.TrimSpace(sharedOwnerID) != sharedOwnerID || len(sharedOwnerID) > 128 {
+			return lambdautil.ErrorResponse(req, apperr.Validation("El identificador del creador no es válido"))
+		}
+		ownerID = sharedOwnerID
+	}
+	quotation, err := getQuotation(ctx, app.DDB, app.Config.ProgramsTableName, ownerID, quotationID)
 	if err != nil {
 		logger.WarnOrError(log, err, "getQuotationFailed")
 		return lambdautil.ErrorResponse(req, err)
@@ -79,11 +86,15 @@ func getQuotation(ctx context.Context, ddb awsddb.Client, tableName, userID, quo
 		return domain.Favorite{}, apperr.Internal(fmt.Errorf("no se pudo serializar la clave de la cotización: %w", err))
 	}
 
-	output, err := ddb.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(tableName), Key: rawKey, ConsistentRead: aws.Bool(false)})
+	output, err := ddb.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(tableName), Key: rawKey, ConsistentRead: aws.Bool(true)})
 	if err != nil {
 		return domain.Favorite{}, apperr.Internal(fmt.Errorf("no se pudo obtener la cotización: %w", err))
 	}
 	if output == nil || len(output.Item) == 0 {
+		return domain.Favorite{}, apperr.NotFound("La cotización no existe")
+	}
+
+	if _, deleted := output.Item["deletedAt"]; deleted {
 		return domain.Favorite{}, apperr.NotFound("La cotización no existe")
 	}
 

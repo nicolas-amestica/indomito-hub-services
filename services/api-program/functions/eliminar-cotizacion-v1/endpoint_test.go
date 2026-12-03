@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -31,22 +32,27 @@ const (
 
 type fakeDDB struct {
 	t           *testing.T
-	deleteInput *dynamodb.DeleteItemInput
+	deleteInput *dynamodb.UpdateItemInput
 	deleteErr   error
 }
 
-func (f *fakeDDB) DeleteItem(
+func (f *fakeDDB) UpdateItem(
 	ctx context.Context,
-	params *dynamodb.DeleteItemInput,
+	params *dynamodb.UpdateItemInput,
 	_ ...func(*dynamodb.Options),
-) (*dynamodb.DeleteItemOutput, error) {
+) (*dynamodb.UpdateItemOutput, error) {
 	f.t.Helper()
 	if ctx == nil {
-		f.t.Fatal("DeleteItem recibió un contexto nil")
+		f.t.Fatal("UpdateItem recibió un contexto nil")
 	}
 	f.deleteInput = params
 
-	return &dynamodb.DeleteItemOutput{}, f.deleteErr
+	return &dynamodb.UpdateItemOutput{}, f.deleteErr
+}
+
+func (f *fakeDDB) DeleteItem(context.Context, *dynamodb.DeleteItemInput, ...func(*dynamodb.Options)) (*dynamodb.DeleteItemOutput, error) {
+	f.t.Fatal("el borrado lógico no debe usar DeleteItem")
+	return nil, nil
 }
 
 func (f *fakeDDB) GetItem(context.Context, *dynamodb.GetItemInput, ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
@@ -61,11 +67,6 @@ func (f *fakeDDB) Query(context.Context, *dynamodb.QueryInput, ...func(*dynamodb
 
 func (f *fakeDDB) PutItem(context.Context, *dynamodb.PutItemInput, ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error) {
 	f.t.Fatal("eliminar un favorito no debe usar PutItem")
-	return nil, nil
-}
-
-func (f *fakeDDB) UpdateItem(context.Context, *dynamodb.UpdateItemInput, ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {
-	f.t.Fatal("eliminar un favorito no debe usar UpdateItem")
 	return nil, nil
 }
 
@@ -120,13 +121,28 @@ func TestHandleDeletesFavoriteFromAuthenticatedUserPartition(t *testing.T) {
 		t.Errorf("respuesta = (%d, %q), want 204 sin cuerpo", response.StatusCode, response.Body)
 	}
 	if ddb.deleteInput == nil {
-		t.Fatal("DeleteItem no fue invocado")
+		t.Fatal("UpdateItem no fue invocado")
 	}
 	if got := aws.ToString(ddb.deleteInput.TableName); got != testTableName {
 		t.Errorf("TableName = %q, want %q", got, testTableName)
 	}
-	if got := aws.ToString(ddb.deleteInput.ConditionExpression); got != "attribute_exists(pk) AND attribute_exists(sk)" {
+	if got := aws.ToString(ddb.deleteInput.ConditionExpression); got != "attribute_exists(pk) AND attribute_exists(sk) AND attribute_not_exists(deletedAt)" {
 		t.Errorf("ConditionExpression = %q", got)
+	}
+
+	var audit struct {
+		Status    string `dynamodbav:":status"`
+		DeletedBy string `dynamodbav:":deletedBy"`
+		DeletedAt string `dynamodbav:":deletedAt"`
+	}
+	if err := attributevalue.UnmarshalMap(ddb.deleteInput.ExpressionAttributeValues, &audit); err != nil {
+		t.Fatal(err)
+	}
+	if audit.Status != "deleted" || audit.DeletedBy != testUserID {
+		t.Fatalf("auditoría incorrecta: %+v", audit)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, audit.DeletedAt); err != nil {
+		t.Fatalf("fecha de borrado inválida: %v", err)
 	}
 
 	var key domain.Key
@@ -202,7 +218,7 @@ func TestHandleRejectsInvalidIDAndMissingIdentityBeforeDeleting(t *testing.T) {
 				t.Errorf("respuesta = (%d, %s), want %s", response.StatusCode, response.Body, tc.wantCode)
 			}
 			if ddb.deleteInput != nil {
-				t.Error("la solicitud inválida alcanzó DeleteItem")
+				t.Error("la solicitud inválida alcanzó UpdateItem")
 			}
 		})
 	}

@@ -186,7 +186,7 @@ func TestHandleUpdatesExistingFavorite(t *testing.T) {
 	if ddb.updateInput.ReturnValues != types.ReturnValueAllNew {
 		t.Errorf("ReturnValues = %q, want ALL_NEW", ddb.updateInput.ReturnValues)
 	}
-	if got := aws.ToString(ddb.updateInput.ConditionExpression); got != "attribute_exists(pk) AND attribute_exists(sk)" {
+	if got := aws.ToString(ddb.updateInput.ConditionExpression); got != "attribute_exists(pk) AND attribute_exists(sk) AND attribute_not_exists(deletedAt)" {
 		t.Errorf("ConditionExpression = %q", got)
 	}
 

@@ -1,5 +1,4 @@
-// Package eliminarfavoritov1 implementa DELETE /favoritos/{id-favorito} para
-// eliminar un favorito del usuario autenticado.
+// Package eliminarcotizacionv1 registra el borrado lógico de una cotización propia.
 package eliminarcotizacionv1
 
 import (
@@ -8,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -128,10 +128,17 @@ func deleteFavorite(
 		return apperr.Internal(fmt.Errorf("no se pudo serializar la clave del favorito: %w", err))
 	}
 
-	_, err = ddb.DeleteItem(ctx, &dynamodb.DeleteItemInput{
-		TableName:           aws.String(tableName),
-		Key:                 rawKey,
-		ConditionExpression: aws.String("attribute_exists(pk) AND attribute_exists(sk)"),
+	_, err = ddb.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:                aws.String(tableName),
+		Key:                      rawKey,
+		ConditionExpression:      aws.String("attribute_exists(pk) AND attribute_exists(sk) AND attribute_not_exists(deletedAt)"),
+		UpdateExpression:         aws.String("SET #status = :status, deletedAt = :deletedAt, deletedBy = :deletedBy"),
+		ExpressionAttributeNames: map[string]string{"#status": "status"},
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":status":    &types.AttributeValueMemberS{Value: "deleted"},
+			":deletedAt": &types.AttributeValueMemberS{Value: time.Now().UTC().Format(time.RFC3339Nano)},
+			":deletedBy": &types.AttributeValueMemberS{Value: userID},
+		},
 	})
 	if err != nil {
 		var conditionalFailure *types.ConditionalCheckFailedException
