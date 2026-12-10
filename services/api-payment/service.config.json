@@ -48,6 +48,10 @@
     {"name":"fn-registrar-operacion-cuenta-v1","entrypoint":"./cmd/fn-registrar-operacion-cuenta-v1"},
     {"name":"fn-crear-checkout-cuota-v1","entrypoint":"./cmd/fn-crear-checkout-cuota-v1"},
     {"name":"fn-obtener-intento-cuota-v1","entrypoint":"./cmd/fn-obtener-intento-cuota-v1"},
+    {"name":"fn-consultar-cuenta-grupal-v1","entrypoint":"./cmd/fn-consultar-cuenta-grupal-v1"},
+    {"name":"fn-obtener-cuenta-grupal-v1","entrypoint":"./cmd/fn-obtener-cuenta-grupal-v1"},
+    {"name":"fn-crear-checkout-grupal-v1","entrypoint":"./cmd/fn-crear-checkout-grupal-v1"},
+    {"name":"fn-obtener-intento-grupal-v1","entrypoint":"./cmd/fn-obtener-intento-grupal-v1"},
     {
       "name": "fn-notificacion-cuota-khipu-v1",
       "entrypoint": "./cmd/fn-notificacion-cuota-khipu-v1"

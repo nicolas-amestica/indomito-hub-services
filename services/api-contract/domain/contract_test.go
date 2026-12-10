@@ -135,3 +135,18 @@ func TestReviewTransitions(t *testing.T) {
 		}
 	}
 }
+
+func TestPaymentModeDefaultsToIndividualAndRejectsUnknown(t *testing.T) {
+	content := validContent()
+	if content.EffectivePaymentMode() != PaymentModeIndividual {
+		t.Fatalf("missing mode = %q", content.EffectivePaymentMode())
+	}
+	NormalizePayments(&content)
+	if content.PaymentMode != PaymentModeIndividual {
+		t.Fatalf("normalized mode = %q", content.PaymentMode)
+	}
+	content.PaymentMode = PaymentMode("MASTER")
+	if err := ValidateContent(content); err == nil {
+		t.Fatal("expected invalid payment mode")
+	}
+}

@@ -15,7 +15,17 @@ type Participant struct {
 }
 
 // Startup contiene la instantánea aprobada y el calendario explícitamente acordado.
+const (
+	PaymentModeIndividual = "INDIVIDUAL"
+	PaymentModeGroup      = "GROUP"
+)
+
 type Startup struct {
+	PaymentMode         string            `json:"paymentMode"`
+	InstitutionName     string            `json:"institutionName"`
+	Course              string            `json:"course"`
+	Season              string            `json:"season"`
+	TotalAmount         int64             `json:"totalAmount"`
 	LookupKeys          map[string]string `json:"lookupKeys,omitempty"`
 	TripID              string            `json:"tripId"`
 	ContractID          string            `json:"contractId"`
@@ -32,7 +42,16 @@ type Startup struct {
 
 // Start genera cuentas deterministas; no registra dinero recibido ni activa un plan parcialmente publicado.
 func Start(s Startup) ([]Account, error) {
-	if !s.Approved || s.TripID == "" || s.ContractID == "" || s.ContractVersion < 1 || s.PricePerPayer < 1 || s.PricePerPayer > MaxAmount || s.DepositAgreed < 0 || s.FreeCount < 0 || len(s.Participants) < 1 || len(s.Participants) > 1000 || len(s.DueDates) < 1 || len(s.DueDates) > 120 || s.DaysBeforeDeparture < 0 || s.DaysBeforeDeparture > 365 {
+	if s.PaymentMode == "" {
+		s.PaymentMode = PaymentModeIndividual
+	}
+	if s.PaymentMode != PaymentModeIndividual && s.PaymentMode != PaymentModeGroup {
+		return nil, ErrInvalid
+	}
+	if !s.Approved || s.TripID == "" || s.ContractID == "" || s.ContractVersion < 1 || s.DepositAgreed < 0 || s.FreeCount < 0 || len(s.DueDates) < 1 || len(s.DueDates) > 120 || s.DaysBeforeDeparture < 0 || s.DaysBeforeDeparture > 365 {
+		return nil, ErrInvalid
+	}
+	if s.PaymentMode == PaymentModeIndividual && (s.PricePerPayer < 1 || s.PricePerPayer > MaxAmount || len(s.Participants) < 1 || len(s.Participants) > 1000) {
 		return nil, ErrInvalid
 	}
 	previous := ""
@@ -47,6 +66,20 @@ func Start(s Startup) ([]Account, error) {
 		if err != nil || previous > departure.AddDate(0, 0, -s.DaysBeforeDeparture).Format(time.DateOnly) {
 			return nil, ErrInvalid
 		}
+	}
+	if s.PaymentMode == PaymentModeGroup {
+		if s.TotalAmount < 1 || s.TotalAmount > MaxAmount || s.DepositAgreed > s.TotalAmount {
+			return nil, ErrInvalid
+		}
+		account := Account{ID: s.ContractID, TripID: s.TripID, ParticipantID: s.ContractID, PaymentMode: PaymentModeGroup, InstitutionName: s.InstitutionName, Course: s.Course, Season: s.Season, Version: 1, Active: true, DepositAgreed: s.DepositAgreed, Installments: make([]Installment, 0, len(s.DueDates))}
+		balance := s.TotalAmount - s.DepositAgreed
+		for index, dueDate := range s.DueDates {
+			account.Installments = append(account.Installments, Installment{ID: fmt.Sprintf("%04d", index+1), DueDate: dueDate, Original: shareFirst(balance, len(s.DueDates), index)})
+		}
+		if err := account.Validate(); err != nil {
+			return nil, err
+		}
+		return []Account{account}, nil
 	}
 	people := append([]Participant(nil), s.Participants...)
 	sort.Slice(people, func(i, j int) bool { return people[i].ID < people[j].ID })
@@ -66,7 +99,7 @@ func Start(s Startup) ([]Account, error) {
 	accounts := make([]Account, 0, len(people))
 	payer := 0
 	for _, p := range people {
-		a := Account{ID: p.ID, TripID: s.TripID, ParticipantID: p.ID, Version: 1, Active: true, Free: p.Free, Installments: []Installment{}}
+		a := Account{ID: p.ID, TripID: s.TripID, ParticipantID: p.ID, PaymentMode: PaymentModeIndividual, InstitutionName: s.InstitutionName, Course: s.Course, Season: s.Season, Version: 1, Active: true, Free: p.Free, Installments: []Installment{}}
 		if !p.Free {
 			a.DepositAgreed = share(s.DepositAgreed, payers, payer)
 			balance := s.PricePerPayer - a.DepositAgreed
@@ -89,4 +122,12 @@ func share(total int64, count, index int) int64 {
 		value++
 	}
 	return value
+}
+
+func shareFirst(total int64, count, index int) int64 {
+	base := total / int64(count)
+	if index == 0 {
+		return base + total%int64(count)
+	}
+	return base
 }

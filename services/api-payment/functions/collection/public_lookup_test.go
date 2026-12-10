@@ -3,6 +3,7 @@ package collection
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 	"sync"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"ind-hub-api-gox-sls-pri-gh/libs/paymentaccess"
+	domain "ind-hub-api-gox-sls-pri-gh/services/api-payment/domain/collection"
 
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
@@ -300,5 +302,34 @@ func TestPublicLookupCooldownAcrossNetworks(t *testing.T) {
 	response, err := app.HandleLookup(ctx, lookupRequest(`{"rut":"12345678-5","tripCode":"ZW23CD"}`))
 	if err != nil || response.StatusCode != 429 || response.Headers["Retry-After"] != "300" {
 		t.Fatalf("fourth failure: status=%d headers=%v err=%v", response.StatusCode, response.Headers, err)
+	}
+}
+
+func TestGroupLookupRequiresFullMatchingContractAndGroupAccount(t *testing.T) {
+	service, db := serviceFixture(t)
+	secret := strings.Repeat("group-test-only-", 3)
+	contractID := "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+	codeKey, err := paymentaccess.CodeKey(secret, "AB23CD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	account := domain.Account{ID: contractID, TripID: contractID, ParticipantID: contractID, PaymentMode: domain.PaymentModeGroup, Version: 1, Active: true, InstitutionName: "Colegio", Course: "4 medio", Season: "2027", Installments: []domain.Installment{{ID: "0001", DueDate: "2027-01-05", Original: 100}}}
+	for _, row := range []record{{PK: codeKey, SK: "META", TripID: contractID, Status: "RESERVED_APPROVED", CodeVersion: 1}, {PK: "TRIP#" + contractID, SK: "META", Status: "ACTIVE"}, {PK: "ACCOUNT#" + contractID, SK: "META", Version: 1, Account: &account}} {
+		saveLookupRow(t, db, row)
+	}
+	app := PublicApp{Accounts: service, LookupSecret: secret}
+	resolved, _, _, err := app.ResolveGroup(context.Background(), contractID, "AB23CD")
+	if err != nil || resolved.ID != contractID || resolved.EffectivePaymentMode() != domain.PaymentModeGroup {
+		t.Fatalf("group lookup failed: %#v %v", resolved, err)
+	}
+	for _, invalid := range []string{contractID[:12], "01ARZ3NDEKTSV4RRFFQ69G5FAA"} {
+		if _, _, _, err = app.ResolveGroup(context.Background(), invalid, "AB23CD"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("invalid contract %q accepted: %v", invalid, err)
+		}
+	}
+	account.PaymentMode = domain.PaymentModeIndividual
+	saveLookupRow(t, db, record{PK: "ACCOUNT#" + contractID, SK: "META", Version: 1, Account: &account})
+	if _, _, _, err = app.ResolveGroup(context.Background(), contractID, "AB23CD"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("individual account accepted: %v", err)
 	}
 }

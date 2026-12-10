@@ -60,6 +60,7 @@ type PublicInstallment struct {
 
 // PublicAccount es una vista de consulta; esta etapa todavía no habilita checkout.
 type PublicAccount struct {
+	PaymentMode      string                `json:"paymentMode"`
 	ReviewRequired   bool                  `json:"reviewRequired"`
 	ReviewAttemptID  string                `json:"reviewAttemptId,omitempty"`
 	OpenAttemptID    string                `json:"openAttemptId,omitempty"`
@@ -139,7 +140,7 @@ func (a PublicApp) masterOptions(ctx context.Context, code, rut string) ([]Maste
 }
 
 func publicAccountView(account collection.Account, checkoutEnabled bool, recaptchaSiteKey ...string) PublicAccount {
-	view := PublicAccount{Active: account.Active, Free: account.Free, OpenAttemptID: account.OpenAttemptID, CheckoutEnabled: checkoutEnabled, Installments: []PublicInstallment{}}
+	view := PublicAccount{PaymentMode: account.EffectivePaymentMode(), Active: account.Active, Free: account.Free, OpenAttemptID: account.OpenAttemptID, CheckoutEnabled: checkoutEnabled, Installments: []PublicInstallment{}}
 	if checkoutEnabled && len(recaptchaSiteKey) == 1 {
 		view.RecaptchaSiteKey = recaptchaSiteKey[0]
 	}

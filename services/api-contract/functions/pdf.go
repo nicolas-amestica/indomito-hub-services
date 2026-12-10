@@ -141,6 +141,14 @@ func buildClauses(c domain.Content) []clause {
 		start = displayDate(dates[0] + "T00:00:00Z")
 	}
 	paymentClause := fmt.Sprintf("La cantidad inicial es de %d pasajeros pagantes, más %d pasajeros liberados de pago. El valor total por cada pasajero pagante asciende a %s, totalizando %s para el grupo. Al momento de la firma se efectuará un abono inicial de %s, quedando un saldo grupal de %s. Dicho saldo será pagado en %d cuotas mensuales, cada una por un valor grupal de %s, equivalentes a una cuota mensual individual de %s por cada pasajero pagante, a contar de %s.", p.TotalPassengers, p.FreePassengers, money(p.PricePerPerson), money(p.TotalGroup), money(p.DownPayment), money(p.GroupBalance), p.Installments.Quantity, money(p.Installments.GroupInstallmentValue), money(p.Installments.IndividualInstallmentValue), start)
+	if c.EffectivePaymentMode() == domain.PaymentModeGroup {
+		amounts := exactGroupInstallmentAmounts(p.GroupBalance, p.Installments.Quantity)
+		formatted := make([]string, 0, len(amounts))
+		for index, amount := range amounts {
+			formatted = append(formatted, fmt.Sprintf("cuota %d: %s", index+1, money(amount)))
+		}
+		paymentClause = fmt.Sprintf("La modalidad de pago es grupal. Existe una sola cuenta para este contrato. El valor total del grupo es %s. Al momento de la firma se efectuará un abono inicial de %s, quedando un saldo grupal de %s. Dicho saldo será pagado en %d cuotas mensuales (%s), a contar de %s. Cada checkout cobra el monto completo de la primera cuota pendiente.", money(p.TotalGroup), money(p.DownPayment), money(p.GroupBalance), p.Installments.Quantity, strings.Join(formatted, "; "), start)
+	}
 	if p.Installments.StartDay > 0 && p.Installments.StartYear > 0 {
 		paymentClause += fmt.Sprintf(" El vencimiento será el día %d de cada mes; si un mes no contempla dicho día, vencerá el último día de ese mes, manteniéndose el día originalmente pactado para los meses siguientes.", p.Installments.StartDay)
 	}
@@ -159,13 +167,17 @@ func buildClauses(c domain.Content) []clause {
 	}
 	paymentClause += fmt.Sprintf(" El viaje debe estar pagado como máximo %d días antes de la salida. Si el dólar supera %s, el viaje deberá reprogramarse o pagarse la diferencia. Las transferencias o depósitos se efectuarán a la cuenta corriente %s de %s, RUT %s, %s. Enviar comprobante a %s.", p.DaysBeforePayment, money(p.MaxExchangeRate), fallback(p.BankAccount.AccountNumber), fallback(p.BankAccount.AccountHolder), formatRUT(fallback(p.BankAccount.HolderDNI)), fallback(p.BankAccount.Bank), fallback(p.BankAccount.Email))
 	if c.PaymentPortal != nil {
-		paymentClause += fmt.Sprintf(" Para consultar y pagar las cuotas individuales, ingrese a %s e identifique al pasajero mediante su RUT y el código del viaje %s. La consulta estará disponible una vez que el Operador complete la puesta en marcha de la cobranza. Antes de pagar deberá indicar un correo electrónico válido para recibir el comprobante de pago, que no constituye una boleta ni factura tributaria. El código es de uso del grupo; su eventual reemplazo por seguridad será comunicado por el Operador y no modificará los importes ni vencimientos pactados.", c.PaymentPortal.URL, c.PaymentPortal.TripCode)
+		if c.EffectivePaymentMode() == domain.PaymentModeGroup {
+			paymentClause += fmt.Sprintf(" Para consultar y pagar la cuenta grupal, ingrese a %s e identifique el contrato mediante el ULID completo %s y el código de acceso de gira %s. No existe un código maestro alternativo. Antes de pagar deberá indicar un correo electrónico válido para recibir el comprobante de pago, que no constituye una boleta ni factura tributaria.", c.PaymentPortal.URL, c.PaymentPortal.ContractID, c.PaymentPortal.TripCode)
+		} else {
+			paymentClause += fmt.Sprintf(" Para consultar y pagar las cuotas individuales, ingrese a %s e identifique al pasajero mediante su RUT y el código del viaje %s. La consulta estará disponible una vez que el Operador complete la puesta en marcha de la cobranza. Antes de pagar deberá indicar un correo electrónico válido para recibir el comprobante de pago, que no constituye una boleta ni factura tributaria. El código es de uso del grupo; su eventual reemplazo por seguridad será comunicado por el Operador y no modificará los importes ni vencimientos pactados.", c.PaymentPortal.URL, c.PaymentPortal.TripCode)
+		}
 	}
 	rosterClause := "El Operador habilitará a los Representantes o al Pasajero el acceso a un portal en línea para registrar y actualizar la lista de pasajeros del programa. Es responsabilidad exclusiva del Pasajero y de los Representantes mantener dicha lista completa, veraz y al día, con todos los datos exigidos. La lista registrada es la que se presentará en pasos fronterizos y trámites aduaneros. Cualquier omisión, dato faltante o desactualización y sus consecuencias serán de exclusiva responsabilidad del Pasajero y de los Representantes."
 	if co.RefundPolicyVersion >= 2 {
 		rosterClause = "Los Representantes deberán entregar información completa y veraz de los pasajeros e informar oportunamente cualquier cambio. Las altas, bajas y sustituciones se formalizarán mediante anexo aprobado por las partes, sin alterar el contrato original ni transferir pagos automáticamente. El portal de pagos permite consultar y pagar cuotas; no habilita modificaciones de la nómina. Antes de la salida, las partes revisarán la nómina vigente para los trámites del viaje."
 	}
-	return []clause{
+	clauses := []clause{
 		{1, "PRIMERO:", fmt.Sprintf("El Operador y el Pasajero han convenido la realización de un programa de viaje con destino a %s, %s, partiendo desde %s, domiciliado en %s, y retornando al mismo lugar de origen. El programa detallado ha sido firmado por los comparecientes y forma parte integrante de este contrato por acuerdo unánime de ambas partes.", fallback(t.Destination), travelDates, fallback(t.DeparturePoint), fallback(c.Institution.Address))},
 		{2, "SEGUNDO:", "El transporte de los pasajeros se realizará en los medios pactados en el presente contrato, ya sean aéreos, terrestres o marítimos, cuya prestación es de exclusiva responsabilidad del Operador."},
 		{3, "TERCERO:", "El alojamiento hotelero de los pasajeros se realizará en los hoteles, habitaciones y regímenes pactados. Sin perjuicio de lo anterior, estos podrán ser modificados garantizando la misma categoría y condiciones de los servicios contratados, asegurando que todos los pasajeros del grupo permanezcan en un mismo establecimiento."},
@@ -189,6 +201,13 @@ func buildClauses(c domain.Content) []clause {
 		{21, "VIGÉSIMO PRIMERO:", withdrawalClause},
 		{22, "VIGÉSIMO SEGUNDO:", rosterClause},
 		{23, "", "En comprobante, previa lectura, firman y ratifican como representantes."}}
+	if c.EffectivePaymentMode() == domain.PaymentModeGroup {
+		for index := range clauses {
+			clauses[index].text = strings.ReplaceAll(clauses[index].text, "individual", "personal")
+			clauses[index].text = strings.ReplaceAll(clauses[index].text, "Individual", "Personal")
+		}
+	}
+	return clauses
 }
 
 // ─── Métodos de dibujo ───────────────────────────────────────────────────────
@@ -754,4 +773,17 @@ func wrap(text string, max int) []string {
 		lines = append(lines, line)
 	}
 	return lines
+}
+
+func exactGroupInstallmentAmounts(total int64, quantity int) []int64 {
+	if total < 0 || quantity <= 0 {
+		return nil
+	}
+	amounts := make([]int64, quantity)
+	base := total / int64(quantity)
+	amounts[0] = base + total%int64(quantity)
+	for index := 1; index < quantity; index++ {
+		amounts[index] = base
+	}
+	return amounts
 }

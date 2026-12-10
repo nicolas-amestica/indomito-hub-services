@@ -188,3 +188,27 @@ func TestGroupDepositUsesGroupPath(t *testing.T) {
 		t.Fatalf("key=%s want=%s", document.Key, want)
 	}
 }
+
+func TestGroupReceiptPreservesCollectiveIdentity(t *testing.T) {
+	t.Setenv("RECEIPT_VERIFICATION_URL", "https://pagos.dev.girasindomito.cl/verificar-comprobante")
+	row := validReceiptRow()
+	row.DocumentVersion = 4
+	row.Event.PaymentMode = "GROUP"
+	row.Event.InstitutionName = "Colegio Indómito"
+	row.Event.Course = "4 medio A"
+	row.Event.Season = "Temporada 2027"
+	model, err := buildReceiptModel(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if model.PaymentMode != "GROUP" || model.InstitutionName != "Colegio Indómito" || model.Course != "4 medio A" || model.Season != "Temporada 2027" {
+		t.Fatalf("collective identity lost: %#v", model)
+	}
+	document, err := renderReceipt(model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasPrefix(document.Bytes, []byte("%PDF")) {
+		t.Fatal("invalid group receipt")
+	}
+}

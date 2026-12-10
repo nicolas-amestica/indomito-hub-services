@@ -33,6 +33,10 @@ type Account struct {
 	ID                       string        `json:"id"`
 	TripID                   string        `json:"tripId"`
 	ParticipantID            string        `json:"participantId"`
+	PaymentMode              string        `json:"paymentMode"`
+	InstitutionName          string        `json:"institutionName,omitempty"`
+	Course                   string        `json:"course,omitempty"`
+	Season                   string        `json:"season,omitempty"`
 	Version                  int64         `json:"version"`
 	Active                   bool          `json:"active"`
 	Free                     bool          `json:"free"`
@@ -46,6 +50,14 @@ type Account struct {
 	WithdrawalRefundApproved int64         `json:"withdrawalRefundApproved"`
 	UnappliedRefundApproved  int64         `json:"unappliedRefundApproved"`
 	Refunded                 int64         `json:"refunded"`
+}
+
+// EffectivePaymentMode preserves compatibility with accounts created before paymentMode existed.
+func (a Account) EffectivePaymentMode() string {
+	if a.PaymentMode == "" {
+		return PaymentModeIndividual
+	}
+	return a.PaymentMode
 }
 
 // RequiresPaymentReview bloquea nuevos cobros hasta una resolución financiera explícita.
@@ -81,6 +93,10 @@ type Event struct {
 	Type              string  `json:"type"`
 	AccountID         string  `json:"accountId"`
 	TripID            string  `json:"tripId"`
+	PaymentMode       string  `json:"paymentMode,omitempty"`
+	InstitutionName   string  `json:"institutionName,omitempty"`
+	Course            string  `json:"course,omitempty"`
+	Season            string  `json:"season,omitempty"`
 	Amount            int64   `json:"amount"`
 	Basis             int64   `json:"basis"`
 	BasisPoints       int64   `json:"basisPoints"`
@@ -111,12 +127,12 @@ func begin(a Account, audit Audit, kind string) (Change, error) {
 	}
 	a.Installments = append([]Installment(nil), a.Installments...)
 	a.Version++
-	return Change{Account: a, Event: Event{Audit: audit, SchemaVersion: 1, Type: kind, AccountID: a.ID, TripID: a.TripID}}, nil
+	return Change{Account: a, Event: Event{Audit: audit, SchemaVersion: 1, Type: kind, AccountID: a.ID, TripID: a.TripID, PaymentMode: a.EffectivePaymentMode(), InstitutionName: a.InstitutionName, Course: a.Course, Season: a.Season}}, nil
 }
 
 // Validate comprueba invariantes antes de aceptar o persistir una transición.
 func (a Account) Validate() error {
-	if a.ID == "" || a.TripID == "" || a.ParticipantID == "" || a.Version < 1 || len(a.Installments) > 120 {
+	if a.ID == "" || a.TripID == "" || a.ParticipantID == "" || (a.EffectivePaymentMode() != PaymentModeIndividual && a.EffectivePaymentMode() != PaymentModeGroup) || a.Version < 1 || len(a.Installments) > 120 {
 		return ErrInvalid
 	}
 	for _, n := range []int64{a.DepositAgreed, a.DepositReceived, a.UnappliedReceived, a.ReviewedUnapplied, a.WithdrawalRefundApproved, a.UnappliedRefundApproved, a.Refunded} {

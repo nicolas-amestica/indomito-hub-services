@@ -234,7 +234,7 @@ func updateContract(ctx context.Context, req events.APIGatewayV2HTTPRequest, app
 			if err != nil {
 				return errorResponse(503, "La configuración del portal de pagos no está disponible; el contrato no fue aprobado."), nil
 			}
-			current.Content.PaymentPortal, err = issuePaymentPortal(paymentConfig)
+			current.Content.PaymentPortal, err = issuePaymentPortal(paymentConfig, id)
 			if err != nil {
 				return errorResponse(503, "No se pudo emitir el código del viaje."), nil
 			}

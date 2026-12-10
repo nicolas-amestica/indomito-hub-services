@@ -145,11 +145,15 @@ type TaxDocumentsApp struct {
 func newManualSalesReceiptRequest(receiptID string, event domain.Event) TaxDocumentRequest {
 	request := TaxDocumentRequest{SchemaVersion: 2, RequestID: receiptID, SourceEventID: event.CommandID, ReceiptID: receiptID, AccountID: event.AccountID, TripID: event.TripID, Currency: "CLP", GrossAmount: event.Amount, EffectiveDate: event.EffectiveDate, RequestedAt: event.RecordedAt.UTC(), DocumentKind: "BOLETA", DocumentSubtype: manualSalesReceiptKind, IssuanceMode: "SII_DIRECT", Status: taxStatusReady}
 	if event.InstallmentNumber > 0 && event.TripID != "" {
-		reference := event.TripID
-		if len(reference) > 8 {
-			reference = reference[len(reference)-8:]
+		description := fmt.Sprintf("Cuota N.º %d · %s · %s · %s", event.InstallmentNumber, strings.TrimSpace(event.InstitutionName), strings.TrimSpace(event.Course), strings.TrimSpace(event.Season))
+		if strings.TrimSpace(event.InstitutionName) == "" && strings.TrimSpace(event.Course) == "" && strings.TrimSpace(event.Season) == "" {
+			reference := event.TripID
+			if len(reference) > 8 {
+				reference = reference[len(reference)-8:]
+			}
+			description = fmt.Sprintf("Cuota N.º %d Contrato terminado en %s", event.InstallmentNumber, reference)
 		}
-		request.Items = []TaxDocumentItem{{Description: fmt.Sprintf("Cuota N.º %d Contrato terminado en %s", event.InstallmentNumber, reference), Quantity: 1, UnitPrice: event.Amount}}
+		request.Items = []TaxDocumentItem{{Description: description, Quantity: 1, UnitPrice: event.Amount}}
 	}
 	return request
 }

@@ -261,3 +261,65 @@ func FuzzStartupConservesCLP(f *testing.F) {
 		}
 	})
 }
+
+func TestStartGroupAppliesDepositAndConservesBalance(t *testing.T) {
+	tests := []struct {
+		name        string
+		total       int64
+		deposit     int64
+		wantAmounts []int64
+	}{
+		{name: "deposit with residue", total: 100, deposit: 20, wantAmounts: []int64{28, 26, 26}},
+		{name: "zero balance", total: 100, deposit: 100, wantAmounts: []int64{0, 0, 0}},
+		{name: "no deposit", total: 100, deposit: 0, wantAmounts: []int64{34, 33, 33}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			startup := Startup{PaymentMode: PaymentModeGroup, TripID: "01ARZ3NDEKTSV4RRFFQ69G5FAV", ContractID: "01ARZ3NDEKTSV4RRFFQ69G5FAV", ContractVersion: 2, Approved: true, TotalAmount: test.total, DepositAgreed: test.deposit, DueDates: []string{"2027-01-05", "2027-02-05", "2027-03-05"}}
+			accounts, err := Start(startup)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(accounts) != 1 {
+				t.Fatalf("accounts = %d, want 1", len(accounts))
+			}
+			account := accounts[0]
+			if account.ID != startup.ContractID || account.PaymentMode != PaymentModeGroup || account.DepositAgreed != test.deposit {
+				t.Fatalf("unexpected group account: %#v", account)
+			}
+			var installmentsTotal int64
+			for index, installment := range account.Installments {
+				installmentsTotal += installment.Original
+				if installment.Original != test.wantAmounts[index] {
+					t.Fatalf("installment %d = %d, want %d", index+1, installment.Original, test.wantAmounts[index])
+				}
+			}
+			if installmentsTotal != test.total-test.deposit || account.Installments[0].Paid != 0 {
+				t.Fatalf("installmentsTotal=%d firstPaid=%d", installmentsTotal, account.Installments[0].Paid)
+			}
+		})
+	}
+}
+
+func TestOpenAttemptChargesFirstCurrentlyPendingInstallment(t *testing.T) {
+	account := Account{ID: "account", TripID: "trip", ParticipantID: "person", Version: 1, Active: true, Installments: []Installment{{ID: "0001", DueDate: "2027-01-05", Original: 40, Paid: 40}, {ID: "0002", DueDate: "2027-02-05", Original: 30}, {ID: "0003", DueDate: "2027-03-05", Original: 30}}}
+	audit := Audit{CommandID: "command", Actor: "payer", Reason: "checkout", RecordedAt: time.Now().UTC()}
+	_, attempt, err := OpenAttempt(account, audit, "attempt", "payer@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if attempt.InstallmentID != "0002" || attempt.InstallmentNumber != 2 || attempt.Amount != 30 {
+		t.Fatalf("attempt = %#v", attempt)
+	}
+}
+
+func TestStartDefaultsMissingPaymentModeToIndividual(t *testing.T) {
+	startup := Startup{TripID: "trip", ContractID: "contract", ContractVersion: 1, Approved: true, PricePerPayer: 100, Participants: []Participant{{ID: "account"}}, DueDates: []string{"2027-01-05"}}
+	accounts, err := Start(startup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(accounts) != 1 || accounts[0].EffectivePaymentMode() != PaymentModeIndividual || accounts[0].Installments[0].Original != 100 {
+		t.Fatalf("individual compatibility changed: %#v", accounts)
+	}
+}

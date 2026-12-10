@@ -177,3 +177,31 @@ func TestComposeAmendmentPDFSupportsUndefinedAndDefinedDates(t *testing.T) {
 		t.Fatalf("invalid amendment PDF: %d bytes", len(pdf))
 	}
 }
+
+func TestGroupPDFUsesBalanceAfterDepositForInstallments(t *testing.T) {
+	content := domain.Content{}
+	content.PaymentMode = domain.PaymentModeGroup
+	content.Payments.TotalGroup = 100
+	content.Payments.DownPayment = 20
+	content.Payments.GroupBalance = 80
+	content.Payments.Installments.Quantity = 3
+	content.PaymentPortal = &domain.PaymentPortal{URL: "https://pagos.example.cl", ContractID: "01ARZ3NDEKTSV4RRFFQ69G5FAV", TripCode: "ABC234"}
+	clauses := buildClauses(content)
+	payment := clauses[16].text
+	for _, expected := range []string{"una sola cuenta", "total del grupo es $100", "abono inicial de $20", "saldo grupal de $80", "cuota 1: $28", "cuota 2: $26", "cuota 3: $26", "primera cuota pendiente", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "ABC234"} {
+		if !strings.Contains(payment, expected) {
+			t.Fatalf("group payment clause missing %q: %s", expected, payment)
+		}
+	}
+	for _, clause := range clauses {
+		if strings.Contains(strings.ToLower(clause.text), "individual") {
+			t.Fatalf("group PDF contains an individual mention: %s", clause.text)
+		}
+	}
+}
+
+func TestExactGroupInstallmentAmountsSupportsZeroBalance(t *testing.T) {
+	if amounts := exactGroupInstallmentAmounts(0, 3); len(amounts) != 3 || amounts[0] != 0 || amounts[1] != 0 || amounts[2] != 0 {
+		t.Fatalf("zero balance amounts = %#v", amounts)
+	}
+}

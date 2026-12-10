@@ -7,12 +7,13 @@ import (
 	"strings"
 	"time"
 
+	"ind-hub-api-gox-sls-pri-gh/libs/calendar"
+	"ind-hub-api-gox-sls-pri-gh/services/api-payment/domain/collection"
+
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/oklog/ulid/v2"
-	"ind-hub-api-gox-sls-pri-gh/libs/calendar"
-	"ind-hub-api-gox-sls-pri-gh/services/api-payment/domain/collection"
 )
 
 // ContractSource es una frontera de lectura mínima; no importa ni modifica el dominio api-contract.
@@ -25,7 +26,13 @@ type approvedContract struct {
 	ID      string `dynamodbav:"id"`
 	Version int64  `dynamodbav:"version"`
 	Status  string `dynamodbav:"status"`
+	Period  string `dynamodbav:"period"`
 	Content struct {
+		PaymentMode string `dynamodbav:"paymentMode"`
+		Institution struct {
+			Name   string `dynamodbav:"name"`
+			Course string `dynamodbav:"course"`
+		} `dynamodbav:"institution"`
 		PaymentPortal *struct {
 			TripCode string `dynamodbav:"tripCode"`
 		} `dynamodbav:"paymentPortal"`
@@ -44,6 +51,7 @@ type approvedContract struct {
 			TotalPassengers   int   `dynamodbav:"totalPassengers"`
 			FreePassengers    int   `dynamodbav:"freePassengers"`
 			PricePerPerson    int64 `dynamodbav:"pricePerPerson"`
+			TotalGroup        int64 `dynamodbav:"totalGroup"`
 			DownPayment       int64 `dynamodbav:"downPayment"`
 			DaysBeforePayment int   `dynamodbav:"daysBeforePayment"`
 			Installments      struct {
@@ -69,6 +77,11 @@ type RosterMember struct {
 
 // SetupView devuelve condiciones aprobadas para revisión; el POST no acepta importes del navegador.
 type SetupView struct {
+	PaymentMode         string         `json:"paymentMode"`
+	InstitutionName     string         `json:"institutionName"`
+	Course              string         `json:"course"`
+	Season              string         `json:"season"`
+	TotalAmount         int64          `json:"totalAmount"`
 	Status              string         `json:"status"`
 	FreeParticipantIDs  []string       `json:"freeParticipantIds"`
 	ContractID          string         `json:"contractId"`
@@ -126,7 +139,22 @@ func (s ContractSource) LoadApproved(ctx context.Context, id string) (SetupView,
 	if c.Content.PaymentPortal != nil {
 		tripCode = strings.TrimSpace(c.Content.PaymentPortal.TripCode)
 	}
-	view := SetupView{ContractID: id, ContractVersion: c.Version, TripName: c.Content.Plan.Name, DepartureDate: departure, FreeCount: p.FreePassengers, PricePerPayer: p.PricePerPerson, DepositAgreed: p.DownPayment, DueDates: dates, DaysBeforeDeparture: p.DaysBeforePayment, PolicyVersion: 2, TripCode: tripCode, Members: []RosterMember{}}
+	mode := strings.ToUpper(strings.TrimSpace(c.Content.PaymentMode))
+	if mode == "" {
+		mode = collection.PaymentModeIndividual
+	}
+	if mode != collection.PaymentModeIndividual && mode != collection.PaymentModeGroup {
+		return SetupView{}, collection.ErrInvalid
+	}
+	payers := int64(p.TotalPassengers)
+	if p.PricePerPerson < 1 || payers < 1 || payers > collection.MaxAmount/p.PricePerPerson {
+		return SetupView{}, collection.ErrInvalid
+	}
+	totalGroup := payers * p.PricePerPerson
+	if p.DownPayment < 0 || p.DownPayment > totalGroup || (mode == collection.PaymentModeGroup && p.TotalGroup != totalGroup) {
+		return SetupView{}, collection.ErrInvalid
+	}
+	view := SetupView{PaymentMode: mode, InstitutionName: strings.TrimSpace(c.Content.Institution.Name), Course: strings.TrimSpace(c.Content.Institution.Course), Season: strings.TrimSpace(c.Period), TotalAmount: totalGroup, ContractID: id, ContractVersion: c.Version, TripName: c.Content.Plan.Name, DepartureDate: departure, FreeCount: p.FreePassengers, PricePerPayer: p.PricePerPerson, DepositAgreed: p.DownPayment, DueDates: dates, DaysBeforeDeparture: p.DaysBeforePayment, PolicyVersion: 2, TripCode: tripCode, Members: []RosterMember{}}
 	seen := map[string]bool{}
 	for n, person := range c.Content.Passengers {
 		rut := strings.ToUpper(strings.NewReplacer(".", "", " ", "").Replace(strings.TrimSpace(person.DNI)))
@@ -147,7 +175,11 @@ func participantID(id ulid.ULID, version int64, index int) string {
 
 // Startup fija liberados sobre la nómina original; rechaza IDs desconocidos o repetidos.
 func (v SetupView) Startup(version int64, freeIDs []string) (collection.Startup, error) {
-	if version != v.ContractVersion || len(freeIDs) != v.FreeCount || v.PolicyVersion != 2 {
+	expectedFree := v.FreeCount
+	if v.PaymentMode == collection.PaymentModeGroup {
+		expectedFree = 0
+	}
+	if version != v.ContractVersion || len(freeIDs) != expectedFree || v.PolicyVersion != 2 {
 		return collection.Startup{}, collection.ErrConflict
 	}
 	selected := map[string]bool{}
@@ -157,7 +189,10 @@ func (v SetupView) Startup(version int64, freeIDs []string) (collection.Startup,
 		}
 		selected[id] = true
 	}
-	s := collection.Startup{TripID: v.ContractID, ContractID: v.ContractID, ContractVersion: v.ContractVersion, Approved: true, PricePerPayer: v.PricePerPayer, DepositAgreed: v.DepositAgreed, FreeCount: v.FreeCount, DueDates: v.DueDates, DepartureDate: v.DepartureDate, DaysBeforeDeparture: v.DaysBeforeDeparture}
+	s := collection.Startup{PaymentMode: v.PaymentMode, InstitutionName: v.InstitutionName, Course: v.Course, Season: v.Season, TotalAmount: v.TotalAmount, TripID: v.ContractID, ContractID: v.ContractID, ContractVersion: v.ContractVersion, Approved: true, PricePerPayer: v.PricePerPayer, DepositAgreed: v.DepositAgreed, FreeCount: v.FreeCount, DueDates: v.DueDates, DepartureDate: v.DepartureDate, DaysBeforeDeparture: v.DaysBeforeDeparture}
+	if v.PaymentMode == collection.PaymentModeGroup {
+		return s, nil
+	}
 	for _, member := range v.Members {
 		free := selected[member.ID]
 		delete(selected, member.ID)

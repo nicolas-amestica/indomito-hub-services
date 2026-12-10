@@ -183,3 +183,11 @@ func TestReissueMarksOriginalPublicDocumentPending(t *testing.T) {
 		t.Fatalf("traceability missing: original=%+v replacement=%+v public=%+v", originalRow.TaxRequest, replacementRow.TaxRequest, projection.PublicTaxDocument)
 	}
 }
+
+func TestGroupTaxDocumentDescribesCollectiveIdentity(t *testing.T) {
+	event := domain.Event{Audit: domain.Audit{CommandID: "command", RecordedAt: time.Date(2027, 1, 5, 12, 0, 0, 0, time.UTC)}, AccountID: "account", TripID: "trip", PaymentMode: domain.PaymentModeGroup, InstitutionName: "Colegio Indómito", Course: "4 medio A", Season: "Temporada 2027", Amount: 100000, InstallmentNumber: 1, EffectiveDate: "2027-01-05"}
+	request := newManualSalesReceiptRequest("receipt", event)
+	if len(request.Items) != 1 || request.Items[0].Description != "Cuota N.º 1 · Colegio Indómito · 4 medio A · Temporada 2027" {
+		t.Fatalf("unexpected tax description: %#v", request.Items)
+	}
+}

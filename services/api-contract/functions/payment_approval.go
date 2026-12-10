@@ -64,7 +64,7 @@ func newTripCode(source io.Reader) (string, error) {
 	return string(code[:]), nil
 }
 
-func issuePaymentPortal(config PaymentAccessConfig) (*domain.PaymentPortal, error) {
+func issuePaymentPortal(config PaymentAccessConfig, contractID ...string) (*domain.PaymentPortal, error) {
 	if err := config.validate(); err != nil {
 		return nil, err
 	}
@@ -72,7 +72,11 @@ func issuePaymentPortal(config PaymentAccessConfig) (*domain.PaymentPortal, erro
 	if err != nil {
 		return nil, err
 	}
-	return &domain.PaymentPortal{URL: strings.TrimRight(config.URL, "/"), TripCode: code}, nil
+	portal := &domain.PaymentPortal{URL: strings.TrimRight(config.URL, "/"), TripCode: code}
+	if len(contractID) == 1 {
+		portal.ContractID = strings.TrimSpace(contractID[0])
+	}
+	return portal, nil
 }
 
 // paymentApprovalWrites se agrega a la misma transacción del contrato y su auditoría.

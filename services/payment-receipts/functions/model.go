@@ -7,6 +7,10 @@ type financialEvent struct {
 	Type              string    `dynamodbav:"Type"`
 	AccountID         string    `dynamodbav:"AccountID"`
 	TripID            string    `dynamodbav:"TripID"`
+	PaymentMode       string    `dynamodbav:"PaymentMode"`
+	InstitutionName   string    `dynamodbav:"InstitutionName"`
+	Course            string    `dynamodbav:"Course"`
+	Season            string    `dynamodbav:"Season"`
 	InstallmentID     string    `dynamodbav:"InstallmentID"`
 	InstallmentNumber int       `dynamodbav:"InstallmentNumber"`
 	Amount            int64     `dynamodbav:"Amount"`
@@ -34,6 +38,7 @@ type receiptRow struct {
 
 type receiptModel struct {
 	ID, AccountID, TripID, EffectiveDate, PassengerName, PassengerDocument string
+	PaymentMode, InstitutionName, Course, Season                           string
 	VerificationURL                                                        string
 	InstallmentNumber                                                      int
 	Amount                                                                 int64

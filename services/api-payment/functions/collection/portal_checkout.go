@@ -23,6 +23,7 @@ type PortalApp struct {
 	Now             func() time.Time
 	CheckoutEnabled bool
 	Stage           string
+	PaymentMode     string
 	Recaptcha       interface {
 		Assess(context.Context, string, string, string, string) error
 	}
@@ -106,11 +107,11 @@ func (a PortalApp) HandleCheckout(ctx context.Context, req events.APIGatewayV2HT
 		}
 		return portalFailureCode(503, "PAYMENT_SECURITY_UNAVAILABLE")
 	}
-	account, err := a.Accounts.PassengerAccount(ctx, req)
+	account, err := a.Accounts.portalAccount(ctx, req, a.PaymentMode)
 	if err != nil {
 		return portalFailure(403)
 	}
-	if !account.Active || account.Free {
+	if (a.PaymentMode != "" && account.EffectivePaymentMode() != a.PaymentMode) || !account.Active || account.Free {
 		return portalFailure(409)
 	}
 	sessionID, _ := req.RequestContext.Authorizer.Lambda["paymentSessionId"].(string)
@@ -172,8 +173,8 @@ func (a PortalApp) HandleAccount(ctx context.Context, req events.APIGatewayV2HTT
 	if req.RequestContext.HTTP.Method != "GET" {
 		return portalFailure(405)
 	}
-	account, err := a.Accounts.PassengerAccount(ctx, req)
-	if err != nil {
+	account, err := a.Accounts.portalAccount(ctx, req, a.PaymentMode)
+	if err != nil || (a.PaymentMode != "" && account.EffectivePaymentMode() != a.PaymentMode) {
 		return portalFailure(403)
 	}
 	return portalResponse(200, publicAccountView(account, a.CheckoutEnabled))
@@ -348,8 +349,8 @@ func (a PortalApp) HandleAttempt(ctx context.Context, req events.APIGatewayV2HTT
 	if !validPortalID(id) {
 		return portalFailure(404)
 	}
-	account, err := a.Accounts.PassengerAccount(ctx, req)
-	if err != nil {
+	account, err := a.Accounts.portalAccount(ctx, req, a.PaymentMode)
+	if err != nil || (a.PaymentMode != "" && account.EffectivePaymentMode() != a.PaymentMode) {
 		return portalFailure(403)
 	}
 	view, err := a.attemptView(ctx, account, id)

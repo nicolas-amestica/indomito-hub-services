@@ -130,7 +130,23 @@ type ProgramReference struct {
 	UpdatedAt string         `json:"updatedAt" dynamodbav:"updatedAt"`
 	Content   map[string]any `json:"content" dynamodbav:"content"`
 }
+type PaymentMode string
+
+const (
+	PaymentModeIndividual PaymentMode = "INDIVIDUAL"
+	PaymentModeGroup      PaymentMode = "GROUP"
+)
+
+// EffectivePaymentMode preserves compatibility with contracts created before paymentMode existed.
+func (c Content) EffectivePaymentMode() PaymentMode {
+	if c.PaymentMode == "" {
+		return PaymentModeIndividual
+	}
+	return c.PaymentMode
+}
+
 type Content struct {
+	PaymentMode           PaymentMode    `json:"paymentMode,omitempty" dynamodbav:"paymentMode,omitempty"`
 	PaymentPortal         *PaymentPortal `json:"paymentPortal,omitempty" dynamodbav:"paymentPortal,omitempty"`
 	Representatives       []Person       `json:"representatives" dynamodbav:"representatives"`
 	Institution           Institution    `json:"institution" dynamodbav:"institution"`
@@ -360,6 +376,9 @@ func normalizeDateUTC(value string) (string, error) {
 }
 
 func NormalizePayments(content *Content) {
+	if content.PaymentMode == "" {
+		content.PaymentMode = PaymentModeIndividual
+	}
 	passengerCount := len(content.Passengers)
 	maxFree := passengerCount - 1
 	if maxFree < 0 {
@@ -399,6 +418,9 @@ func ceilDivision(value, divisor int64) int64 {
 var rutPattern = regexp.MustCompile(`^(\d{7,8})-([0-9K])$`)
 
 func ValidateContent(content Content) error {
+	if mode := content.EffectivePaymentMode(); mode != PaymentModeIndividual && mode != PaymentModeGroup {
+		return errors.New("la modalidad de pago debe ser INDIVIDUAL o GROUP")
+	}
 	if err := validatePeople("representante de Giras Indomito", content.Representatives, false); err != nil {
 		return err
 	}

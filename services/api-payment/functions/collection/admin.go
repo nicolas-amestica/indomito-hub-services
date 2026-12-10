@@ -80,11 +80,13 @@ func (a AdminApp) HandleSetup(ctx context.Context, req events.APIGatewayV2HTTPRe
 		return domainFailure(req, errors.New("configuración de búsqueda incompleta"))
 	}
 	startup.LookupKeys = map[string]string{}
-	for _, member := range view.Members {
-		lookup, lookupErr := paymentaccess.RUTKey(a.LookupSecret, member.DNI)
-		if lookupErr == nil {
-			startup.LookupKeys[member.ID] = lookup
-		} // Documentos extranjeros se gestionan por administración, no como RUT.
+	if view.PaymentMode == collection.PaymentModeIndividual {
+		for _, member := range view.Members {
+			lookup, lookupErr := paymentaccess.RUTKey(a.LookupSecret, member.DNI)
+			if lookupErr == nil {
+				startup.LookupKeys[member.ID] = lookup
+			} // Documentos extranjeros se gestionan por administración, no como RUT.
+		}
 	}
 	if err = a.Accounts.PreparePlan(ctx, startup, actor); err != nil {
 		return domainFailure(req, err)

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"ind-hub-api-gox-sls-pri-gh/bootstrap"
+	domain "ind-hub-api-gox-sls-pri-gh/services/api-payment/domain/collection"
 
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
@@ -24,9 +25,12 @@ func checkoutEnabledFromEnvironment() (bool, error) {
 	}
 }
 
-// PortalCheckoutHandler exige el contexto de pasajero antes de resolver secretos del proveedor.
-func PortalCheckoutHandler(ctx context.Context, req events.APIGatewayV2HTTPRequest) (events.APIGatewayV2HTTPResponse, error) {
-	if req.RequestContext.Authorizer == nil || req.RequestContext.Authorizer.Lambda["paymentAccess"] != "passenger" {
+func portalCheckoutHandler(ctx context.Context, req events.APIGatewayV2HTTPRequest, mode string) (events.APIGatewayV2HTTPResponse, error) {
+	expectedAccess := "passenger"
+	if mode == domain.PaymentModeGroup {
+		expectedAccess = "group"
+	}
+	if req.RequestContext.Authorizer == nil || req.RequestContext.Authorizer.Lambda["paymentAccess"] != expectedAccess {
 		return portalFailure(403), nil
 	}
 	checkoutEnabled, configErr := checkoutEnabledFromEnvironment()
@@ -41,8 +45,7 @@ func PortalCheckoutHandler(ctx context.Context, req events.APIGatewayV2HTTPReque
 	if !ok {
 		return portalFailure(503), nil
 	}
-	base := strings.TrimRight(os.Getenv("PAYMENTS_BASE_URL"), "/")
-	portalBase := strings.TrimRight(os.Getenv("PAYMENTS_PORTAL_URL"), "/")
+	base, portalBase := strings.TrimRight(os.Getenv("PAYMENTS_BASE_URL"), "/"), strings.TrimRight(os.Getenv("PAYMENTS_PORTAL_URL"), "/")
 	if !secureCheckoutURL(base) || !secureCheckoutURL(portalBase) {
 		return portalFailure(503), nil
 	}
@@ -54,13 +57,16 @@ func PortalCheckoutHandler(ctx context.Context, req events.APIGatewayV2HTTPReque
 	if err != nil {
 		return portalFailure(503), nil
 	}
-	portal := PortalApp{Accounts: app.Accounts, Gateway: gateway, Recaptcha: recaptcha, Now: time.Now, CheckoutEnabled: checkoutEnabled, Stage: stage, URLs: CheckoutURLs{Return: portalBase + "/retorno", Cancel: portalBase + "/cancelado", Notify: base + "/pagos/cuotas/khipu/notificaciones"}}
+	portal := PortalApp{Accounts: app.Accounts, Gateway: gateway, Recaptcha: recaptcha, Now: time.Now, CheckoutEnabled: checkoutEnabled, Stage: stage, PaymentMode: mode, URLs: CheckoutURLs{Return: portalBase + "/retorno", Cancel: portalBase + "/cancelado", Notify: base + "/pagos/cuotas/khipu/notificaciones"}}
 	return portal.HandleCheckout(ctx, req), nil
 }
 
-// PortalAttemptHandler no necesita credenciales Khipu ni permisos de escritura.
-func PortalAttemptHandler(ctx context.Context, req events.APIGatewayV2HTTPRequest) (events.APIGatewayV2HTTPResponse, error) {
-	if req.RequestContext.Authorizer == nil || req.RequestContext.Authorizer.Lambda["paymentAccess"] != "passenger" {
+func portalReadHandler(ctx context.Context, req events.APIGatewayV2HTTPRequest, mode string, attempt bool) (events.APIGatewayV2HTTPResponse, error) {
+	expectedAccess := "passenger"
+	if mode == domain.PaymentModeGroup {
+		expectedAccess = "group"
+	}
+	if req.RequestContext.Authorizer == nil || req.RequestContext.Authorizer.Lambda["paymentAccess"] != expectedAccess {
 		return portalFailure(403), nil
 	}
 	if _, stageErr := currentStage(); stageErr != nil || os.Getenv("PAYMENTS_TABLE_NAME") == "" {
@@ -70,22 +76,28 @@ func PortalAttemptHandler(ctx context.Context, req events.APIGatewayV2HTTPReques
 	if err != nil {
 		return portalFailure(503), nil
 	}
-	portal := PortalApp{Accounts: Service{DB: dynamodb.NewFromConfig(cfg), Table: os.Getenv("PAYMENTS_TABLE_NAME")}, Now: time.Now, CheckoutEnabled: strings.EqualFold(strings.TrimSpace(os.Getenv("PAYMENTS_CHECKOUT_ENABLED")), "true")}
-	return portal.HandleAttempt(ctx, req), nil
+	portal := PortalApp{Accounts: Service{DB: dynamodb.NewFromConfig(cfg), Table: os.Getenv("PAYMENTS_TABLE_NAME")}, Now: time.Now, CheckoutEnabled: strings.EqualFold(strings.TrimSpace(os.Getenv("PAYMENTS_CHECKOUT_ENABLED")), "true"), PaymentMode: mode}
+	if attempt {
+		return portal.HandleAttempt(ctx, req), nil
+	}
+	return portal.HandleAccount(ctx, req), nil
 }
 
-// PortalAccountHandler refresca cuotas después del retorno sin repetir RUT ni código.
+func PortalCheckoutHandler(ctx context.Context, req events.APIGatewayV2HTTPRequest) (events.APIGatewayV2HTTPResponse, error) {
+	return portalCheckoutHandler(ctx, req, domain.PaymentModeIndividual)
+}
+func PortalAttemptHandler(ctx context.Context, req events.APIGatewayV2HTTPRequest) (events.APIGatewayV2HTTPResponse, error) {
+	return portalReadHandler(ctx, req, domain.PaymentModeIndividual, true)
+}
 func PortalAccountHandler(ctx context.Context, req events.APIGatewayV2HTTPRequest) (events.APIGatewayV2HTTPResponse, error) {
-	if req.RequestContext.Authorizer == nil || req.RequestContext.Authorizer.Lambda["paymentAccess"] != "passenger" {
-		return portalFailure(403), nil
-	}
-	if _, stageErr := currentStage(); stageErr != nil || os.Getenv("PAYMENTS_TABLE_NAME") == "" {
-		return portalFailure(503), nil
-	}
-	cfg, err := bootstrap.LoadAWSConfig(ctx, bootstrap.LoadConfig())
-	if err != nil {
-		return portalFailure(503), nil
-	}
-	portal := PortalApp{Accounts: Service{DB: dynamodb.NewFromConfig(cfg), Table: os.Getenv("PAYMENTS_TABLE_NAME")}, Now: time.Now, CheckoutEnabled: strings.EqualFold(strings.TrimSpace(os.Getenv("PAYMENTS_CHECKOUT_ENABLED")), "true")}
-	return portal.HandleAccount(ctx, req), nil
+	return portalReadHandler(ctx, req, domain.PaymentModeIndividual, false)
+}
+func GroupPortalCheckoutHandler(ctx context.Context, req events.APIGatewayV2HTTPRequest) (events.APIGatewayV2HTTPResponse, error) {
+	return portalCheckoutHandler(ctx, req, domain.PaymentModeGroup)
+}
+func GroupPortalAttemptHandler(ctx context.Context, req events.APIGatewayV2HTTPRequest) (events.APIGatewayV2HTTPResponse, error) {
+	return portalReadHandler(ctx, req, domain.PaymentModeGroup, true)
+}
+func GroupPortalAccountHandler(ctx context.Context, req events.APIGatewayV2HTTPRequest) (events.APIGatewayV2HTTPResponse, error) {
+	return portalReadHandler(ctx, req, domain.PaymentModeGroup, false)
 }

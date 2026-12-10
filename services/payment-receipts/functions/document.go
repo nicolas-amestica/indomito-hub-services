@@ -34,7 +34,8 @@ func buildReceiptModel(row receiptRow) (receiptModel, error) {
 		return receiptModel{}, errors.New("INVALID_RECEIPT")
 	}
 	event := row.Event
-	group := event.Type == "GROUP_DEPOSIT_RECEIVED"
+	groupDeposit := event.Type == "GROUP_DEPOSIT_RECEIVED"
+	group := groupDeposit
 	allowed := event.Type == "PAYMENT_RECEIVED" || event.Type == "PAYMENT_REQUIRES_REVIEW" || event.Type == "DEPOSIT_RECEIVED" || group
 	version := row.DocumentVersion
 	if version == 0 {
@@ -55,7 +56,7 @@ func buildReceiptModel(row receiptRow) (receiptModel, error) {
 			return receiptModel{}, errors.New("INVALID_RECEIPT_VERIFICATION_URL")
 		}
 	}
-	return receiptModel{ID: row.ReceiptID, AccountID: event.AccountID, TripID: event.TripID, InstallmentNumber: event.InstallmentNumber, Amount: event.Amount, EffectiveDate: event.EffectiveDate, RecordedAt: event.RecordedAt.UTC(), Review: event.Type == "PAYMENT_REQUIRES_REVIEW", Deposit: event.Type == "DEPOSIT_RECEIVED", GroupDeposit: group, Version: version, PassengerName: name, PassengerDocument: document, VerificationURL: verificationURL}, nil
+	return receiptModel{ID: row.ReceiptID, AccountID: event.AccountID, TripID: event.TripID, PaymentMode: event.PaymentMode, InstitutionName: strings.TrimSpace(event.InstitutionName), Course: strings.TrimSpace(event.Course), Season: strings.TrimSpace(event.Season), InstallmentNumber: event.InstallmentNumber, Amount: event.Amount, EffectiveDate: event.EffectiveDate, RecordedAt: event.RecordedAt.UTC(), Review: event.Type == "PAYMENT_REQUIRES_REVIEW", Deposit: event.Type == "DEPOSIT_RECEIVED", GroupDeposit: groupDeposit, Version: version, PassengerName: name, PassengerDocument: document, VerificationURL: verificationURL}, nil
 }
 
 func renderReceipt(model receiptModel) (renderedDocument, error) {
@@ -76,7 +77,10 @@ func renderReceipt(model receiptModel) (renderedDocument, error) {
 
 	identity := model.AccountID
 	label := "Cuenta del pasajero"
-	if model.GroupDeposit {
+	if model.PaymentMode == "GROUP" {
+		label = "Cuenta grupal"
+		identity = strings.Join([]string{model.InstitutionName, model.Course, model.Season}, " · ")
+	} else if model.GroupDeposit {
 		label, identity = "Alcance", "Grupo de pasajeros pagantes"
 	} else if model.Version >= 4 {
 		label, identity = "Cuenta del pasajero", "Terminada en "+model.AccountID[len(model.AccountID)-6:]
@@ -87,7 +91,9 @@ func renderReceipt(model receiptModel) (renderedDocument, error) {
 	if model.InstallmentNumber > 0 {
 		concept = fmt.Sprintf("Pago %d de gira %s", model.InstallmentNumber, model.TripID)
 	}
-	if model.GroupDeposit {
+	if model.PaymentMode == "GROUP" {
+		concept = fmt.Sprintf("Cuota grupal %d recibida", model.InstallmentNumber)
+	} else if model.GroupDeposit {
 		concept = "Abono grupal recibido y asignado"
 	} else if model.Deposit {
 		concept = "Abono recibido"
