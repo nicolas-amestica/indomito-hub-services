@@ -175,11 +175,7 @@ func participantID(id ulid.ULID, version int64, index int) string {
 
 // Startup fija liberados sobre la nómina original; rechaza IDs desconocidos o repetidos.
 func (v SetupView) Startup(version int64, freeIDs []string) (collection.Startup, error) {
-	expectedFree := v.FreeCount
-	if v.PaymentMode == collection.PaymentModeGroup {
-		expectedFree = 0
-	}
-	if version != v.ContractVersion || len(freeIDs) != expectedFree || v.PolicyVersion != 2 {
+	if version != v.ContractVersion || len(freeIDs) != v.FreeCount || v.PolicyVersion != 2 {
 		return collection.Startup{}, collection.ErrConflict
 	}
 	selected := map[string]bool{}
@@ -190,9 +186,6 @@ func (v SetupView) Startup(version int64, freeIDs []string) (collection.Startup,
 		selected[id] = true
 	}
 	s := collection.Startup{PaymentMode: v.PaymentMode, InstitutionName: v.InstitutionName, Course: v.Course, Season: v.Season, TotalAmount: v.TotalAmount, TripID: v.ContractID, ContractID: v.ContractID, ContractVersion: v.ContractVersion, Approved: true, PricePerPayer: v.PricePerPayer, DepositAgreed: v.DepositAgreed, FreeCount: v.FreeCount, DueDates: v.DueDates, DepartureDate: v.DepartureDate, DaysBeforeDeparture: v.DaysBeforeDeparture}
-	if v.PaymentMode == collection.PaymentModeGroup {
-		return s, nil
-	}
 	for _, member := range v.Members {
 		free := selected[member.ID]
 		delete(selected, member.ID)

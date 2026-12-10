@@ -3,13 +3,16 @@ package collection
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
+
+	"ind-hub-api-gox-sls-pri-gh/libs/paymentaccess"
+	domaincollection "ind-hub-api-gox-sls-pri-gh/services/api-payment/domain/collection"
 
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
-	"ind-hub-api-gox-sls-pri-gh/libs/paymentaccess"
 )
 
 const approvedID = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
@@ -144,6 +147,77 @@ func TestContractSourceRejectsDraftOrLegacyPolicy(t *testing.T) {
 			}
 			if _, err := app.Contracts.LoadApproved(context.Background(), approvedID); err == nil {
 				t.Fatal("unapproved or historical contract silently activated")
+			}
+		})
+	}
+}
+
+func TestGroupSetupPreservesFreeParticipantsWithoutCreatingIndividualAccounts(t *testing.T) {
+	app, db := adminFixture(t)
+	content := db.items["CONTRACT#"+approvedID+"/METADATA"]["content"].(*types.AttributeValueMemberM).Value
+	content["paymentMode"] = &types.AttributeValueMemberS{Value: "GROUP"}
+	payments := content["payments"].(*types.AttributeValueMemberM).Value
+	payments["totalGroup"] = &types.AttributeValueMemberN{Value: "110000"}
+
+	ctx := context.Background()
+	view, err := app.Contracts.LoadApproved(ctx, approvedID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(SetupRequest{ContractVersion: view.ContractVersion, FreeParticipantIDs: []string{view.Members[1].ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := app.HandleSetup(ctx, adminRequest("POST", string(body)))
+	if err != nil || response.StatusCode != 200 {
+		t.Fatalf("group setup failed: %+v %v", response, err)
+	}
+	group, err := app.Accounts.GetAccount(ctx, approvedID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	total := group.DepositAgreed
+	for _, installment := range group.Installments {
+		total += installment.Original
+	}
+	if group.PaymentMode != domaincollection.PaymentModeGroup || total != 110000 {
+		t.Fatalf("wrong group account: %+v", group)
+	}
+	for _, member := range view.Members {
+		if _, accountErr := app.Accounts.GetAccount(ctx, member.ID); !errors.Is(accountErr, ErrNotFound) {
+			t.Fatalf("individual account created for %s: %v", member.ID, accountErr)
+		}
+	}
+	snapshot, err := app.Accounts.read(ctx, "TRIP#"+approvedID, "SETUP")
+	if err != nil || snapshot.Startup == nil || len(snapshot.Startup.Participants) != len(view.Members) || !snapshot.Startup.Participants[1].Free {
+		t.Fatalf("group roster missing from snapshot: %+v %v", snapshot.Startup, err)
+	}
+	readResponse, err := app.HandleSetup(ctx, adminRequest("GET", ""))
+	var envelope struct {
+		Data SetupView `json:"data"`
+	}
+	if err != nil || json.Unmarshal([]byte(readResponse.Body), &envelope) != nil || envelope.Data.Status != "ACTIVE" || len(envelope.Data.FreeParticipantIDs) != 1 || envelope.Data.FreeParticipantIDs[0] != view.Members[1].ID {
+		t.Fatalf("group GET lost free participant: %s", readResponse.Body)
+	}
+}
+
+func TestGroupSetupRejectsUnknownDuplicateAndWrongFreeCount(t *testing.T) {
+	view := SetupView{
+		PaymentMode:     domaincollection.PaymentModeGroup,
+		ContractID:      approvedID,
+		ContractVersion: 2,
+		FreeCount:       2,
+		PolicyVersion:   2,
+		Members:         []RosterMember{{ID: "a"}, {ID: "b"}, {ID: "c"}},
+	}
+	for name, freeIDs := range map[string][]string{
+		"unknown":     {"a", "unknown"},
+		"duplicate":   {"a", "a"},
+		"wrong count": {"a"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := view.Startup(2, freeIDs); err == nil {
+				t.Fatal("invalid group free participants accepted")
 			}
 		})
 	}

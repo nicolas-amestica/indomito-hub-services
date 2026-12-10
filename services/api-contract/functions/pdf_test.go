@@ -87,8 +87,8 @@ func TestContractTextFormatsEveryRUTSource(t *testing.T) {
 	if !strings.Contains(general, "7.654.796-4") || !strings.Contains(general, "12.345.678-5") || !strings.Contains(general, "77.654.796-4") {
 		t.Fatalf("general text has unformatted RUTs: %q", general)
 	}
-	if !strings.Contains(buildClauses(content)[16].text, "77.654.796-4") {
-		t.Fatal("payment holder RUT was not formatted in clause 17")
+	if strings.Contains(buildClauses(content)[16].text, "77.654.796-4") {
+		t.Fatal("payment clause must not expose bank account holder data")
 	}
 }
 
@@ -193,9 +193,36 @@ func TestGroupPDFUsesBalanceAfterDepositForInstallments(t *testing.T) {
 			t.Fatalf("group payment clause missing %q: %s", expected, payment)
 		}
 	}
+	for _, forbidden := range []string{"transferencias o depósitos", "cuenta corriente", "ULID completo", "código maestro", "no constituye una boleta"} {
+		if strings.Contains(strings.ToLower(payment), strings.ToLower(forbidden)) {
+			t.Fatalf("group payment clause contains forbidden text %q: %s", forbidden, payment)
+		}
+	}
+	for _, expected := range []string{"mediante su código de contrato", "comprobante de pago y la boleta de venta del SII"} {
+		if !strings.Contains(payment, expected) {
+			t.Fatalf("group payment clause missing %q: %s", expected, payment)
+		}
+	}
 	for _, clause := range clauses {
 		if strings.Contains(strings.ToLower(clause.text), "individual") {
 			t.Fatalf("group PDF contains an individual mention: %s", clause.text)
+		}
+	}
+}
+
+func TestIndividualPDFRequiresPortalPaymentsAndMentionsSIIBill(t *testing.T) {
+	content := domain.Content{}
+	content.PaymentMode = domain.PaymentModeIndividual
+	content.PaymentPortal = &domain.PaymentPortal{URL: "https://pagos.example.cl", TripCode: "ABC234"}
+	payment := buildClauses(content)[16].text
+	for _, expected := range []string{"RUT y el código del viaje ABC234", "comprobante de pago y la boleta de venta del SII"} {
+		if !strings.Contains(payment, expected) {
+			t.Fatalf("individual payment clause missing %q: %s", expected, payment)
+		}
+	}
+	for _, forbidden := range []string{"transferencias o depósitos", "cuenta corriente", "no constituye una boleta"} {
+		if strings.Contains(strings.ToLower(payment), strings.ToLower(forbidden)) {
+			t.Fatalf("individual payment clause contains forbidden text %q: %s", forbidden, payment)
 		}
 	}
 }

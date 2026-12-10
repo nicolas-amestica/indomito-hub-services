@@ -7,11 +7,12 @@ import (
 	"strings"
 	"testing"
 
+	"ind-hub-api-gox-sls-pri-gh/services/api-contract/domain"
+
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
-	"ind-hub-api-gox-sls-pri-gh/services/api-contract/domain"
 )
 
 func accessFixture() PaymentAccessConfig {
@@ -133,7 +134,7 @@ func TestPaymentInstructionsOnlyWhenIssuedByServer(t *testing.T) {
 	}
 	c.PaymentPortal = &domain.PaymentPortal{URL: "https://pagos.example.test", TripCode: "234567"}
 	text := buildClauses(c)[16].text
-	for _, value := range []string{c.PaymentPortal.URL, "234567", "su RUT", "puesta en marcha", "no constituye una boleta"} {
+	for _, value := range []string{c.PaymentPortal.URL, "234567", "su RUT", "puesta en marcha", "comprobante de pago y la boleta de venta del SII"} {
 		if !strings.Contains(text, value) {
 			t.Fatalf("missing %s", value)
 		}
