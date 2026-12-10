@@ -90,14 +90,20 @@ func TestReceivedDTEFindings(t *testing.T) {
 		want       int
 	}{
 		{"fresh", testNow.Format(time.RFC3339), 0, 0, 0},
-		{"stale", testNow.Add(-51 * time.Minute).Format(time.RFC3339), 0, 0, 1},
+		{"hourly cadence", testNow.Add(-60 * time.Minute).Format(time.RFC3339), 0, 0, 0},
+		{"at threshold", testNow.Add(-90 * time.Minute).Format(time.RFC3339), 0, 0, 0},
+		{"stale", testNow.Add(-91 * time.Minute).Format(time.RFC3339), 0, 0, 1},
 		{"missing", "", 0, 0, 1},
 		{"errors and DLQ", testNow.Format(time.RFC3339), 1, 2, 2},
 		{"invalid clock", testNow.Add(time.Hour).Format(time.RFC3339), 0, 0, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := len(receivedFindings(receivedHealth{LastSuccess: tc.last, Errors: tc.errors, DeadLetters: tc.dlq}, testNow)); got != tc.want {
+			findings := receivedFindings(receivedHealth{LastSuccess: tc.last, Errors: tc.errors, DeadLetters: tc.dlq}, testNow)
+			if got := len(findings); got != tc.want {
 				t.Fatalf("findings %d want %d", got, tc.want)
+			}
+			if tc.name == "stale" && (findings[0].Code != "DTE_STALE" || !strings.Contains(findings[0].Label, "90 minutos")) {
+				t.Fatalf("unexpected stale finding: %+v", findings[0])
 			}
 		})
 	}

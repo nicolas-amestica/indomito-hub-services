@@ -3,6 +3,7 @@ package functions
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +16,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	sqstypes "github.com/aws/aws-sdk-go-v2/service/sqs/types"
 )
+
+const receivedStaleMinutes = 90
 
 type receivedHealth struct {
 	LastSuccess       string
@@ -91,8 +94,8 @@ func (p receivedAWSProbe) Read(ctx context.Context, now time.Time) (receivedHeal
 func receivedFindings(health receivedHealth, now time.Time) []finding {
 	var findings []finding
 	last, err := time.Parse(time.RFC3339Nano, health.LastSuccess)
-	if err != nil || last.After(now.Add(5*time.Minute)) || now.Sub(last) > 50*time.Minute {
-		findings = append(findings, finding{"DTE_STALE", "received", "DTE recibidos: no hay una lectura exitosa confirmada durante los últimos 50 minutos. Revisar Gmail OAuth, la tarea programada y los logs del worker."})
+	if err != nil || last.After(now.Add(5*time.Minute)) || now.Sub(last) > receivedStaleMinutes*time.Minute {
+		findings = append(findings, finding{"DTE_STALE", "received", fmt.Sprintf("DTE recibidos: no hay una lectura exitosa confirmada durante los últimos %d minutos. Revisar Gmail OAuth, la tarea programada y los logs del worker.", receivedStaleMinutes)})
 	}
 	if health.Errors > 0 || health.Throttles > 0 {
 		findings = append(findings, finding{"DTE_ERRORS", "received", "DTE recibidos: hubo errores o límites de concurrencia durante los últimos 20 minutos. Revisar logs antes de reintentar."})
