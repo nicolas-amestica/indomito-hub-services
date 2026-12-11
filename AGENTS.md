@@ -30,6 +30,16 @@
 3. Jerarquía: `docs/standards/` > `ai/source/` > `<repo>/docs/ai/` > `<repo>/AGENTS.md`
 4. Archivos `AUTO-GENERATED`: no editar. Fuente en `ai/source/`, sync con `sync-context.sh`.
 
+## Protocolo obligatorio de Agentic Engineering Platform 2.0
+
+Aplica este protocolo desde el inicio de toda tarea, aunque el prompt no lo mencione.
+
+1. Identifica el repositorio, alcance y riesgo. Consulta su contexto compilado y las skills aplicables. Descubre los mecanismos disponibles en el orquestador mediante `docs/agentic-roadmap.md`, los scripts de `package.json`, los workflows de `.github/workflows/` y los perfiles y consumidores de `ai/execution/`. Ejecuta los comandos en el repositorio que los declara.
+2. Usa el flujo mínimo que cubra el trabajo. Para una consulta de solo lectura, inspecciona y cita evidencia. Para trabajo gestionado sobre un consumidor, usa `npm run agent -- enqueue` con un ticket IH vigente y un perfil permitido para su ámbito. Usa `enqueue-plan` cuando debas coordinar dependencias entre ejecuciones. Selecciona las skills por su pertinencia a la tarea.
+3. Respeta las políticas, permisos, sandbox y límites del perfil. En el piloto usa el worktree aislado de la ejecución y reserva `reviewer` para revisión independiente. Si falta una capacidad, permiso, dependencia o aprobación imprescindible, detén el paso afectado e informa el bloqueo, su evidencia y qué se necesita para continuar.
+4. Verifica los criterios de aceptación con las pruebas y quality gates del repositorio. En cambios de plataforma ejecuta los evals aplicables del orquestador (`npm run evals`); para distribución de contexto comprueba los seis consumidores con `npm run sync:check:strict`. Registra repositorio y SHA, cambios, comandos, resultados y límites de la verificación. Vincula ticket, ID de ejecución y PR cuando existan.
+5. En el piloto ejecuta la revisión independiente con `review`. La persona responsable revisa el diff o informe y las pruebas, consulta `status` y aprueba el digest con `approve` antes de publicar. Respeta la autorización humana para publicación, merge y despliegue.
+
 ## Idioma
 
 - Documentación: español correcto con tildes y acentos. Evitar ñ y ü cuando exista alternativa natural (ej: "diseno" → "diseño" se escribe con ñ porque no hay alternativa)
