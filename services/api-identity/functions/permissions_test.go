@@ -1,6 +1,9 @@
 package functions
 
 import (
+	"encoding/base64"
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"ind-hub-api-gox-sls-pri-gh/services/api-identity/domain"
@@ -52,5 +55,45 @@ func TestEffectivePermissionsRestrictsCommunicationsParentToRead(t *testing.T) {
 	}
 	if got := effective[1].Allowances; len(got) != 4 {
 		t.Fatalf("INBOX debe conservar su CRUD y obtuvo %v", got)
+	}
+}
+
+func TestSignTokenEmitsContractManagementAccess(t *testing.T) {
+	permissions := []permissionView{{
+		Module: domain.Module{
+			Code:       "CONTRACT_MANAGEMENT",
+			Level:      "LV2",
+			ParentCode: "PROGRAMS",
+			Endpoints:  []string{"/plantillas-contrato"},
+		},
+		Allowances: []string{"c", "r", "u", "d"},
+	}}
+
+	token := signToken(domain.User{ID: "user-1", Email: "adm@example.invalid", ProfileCode: "ADM"}, permissions, "test-secret")
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		t.Fatalf("JWT inválido: se esperaban 3 segmentos y se obtuvieron %d", len(parts))
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		t.Fatalf("no fue posible decodificar el JWT: %v", err)
+	}
+	var claims struct {
+		Body struct {
+			ProfileCode string `json:"profileCode"`
+			Access      []struct {
+				Endpoint   string `json:"endpoint"`
+				Allowances string `json:"allowances"`
+			} `json:"access"`
+		} `json:"body"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		t.Fatalf("no fue posible leer los claims: %v", err)
+	}
+	if claims.Body.ProfileCode != "ADM" {
+		t.Fatalf("profileCode = %q, se esperaba ADM", claims.Body.ProfileCode)
+	}
+	if len(claims.Body.Access) != 1 || claims.Body.Access[0].Endpoint != "/plantillas-contrato" || claims.Body.Access[0].Allowances != "crud" {
+		t.Fatalf("acceso contractual inesperado: %#v", claims.Body.Access)
 	}
 }

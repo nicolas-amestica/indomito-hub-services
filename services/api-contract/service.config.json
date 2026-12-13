@@ -75,6 +75,42 @@
     {
       "name": "fn-obtener-version-contrato-firmado-v1",
       "entrypoint": "./cmd/fn-obtener-version-contrato-firmado-v1"
+    },
+    {
+      "name": "fn-crear-plantilla-contrato-v1",
+      "entrypoint": "./cmd/fn-crear-plantilla-contrato-v1"
+    },
+    {
+      "name": "fn-listar-plantillas-contrato-v1",
+      "entrypoint": "./cmd/fn-listar-plantillas-contrato-v1"
+    },
+    {
+      "name": "fn-obtener-plantilla-contrato-v1",
+      "entrypoint": "./cmd/fn-obtener-plantilla-contrato-v1"
+    },
+    {
+      "name": "fn-actualizar-plantilla-contrato-v1",
+      "entrypoint": "./cmd/fn-actualizar-plantilla-contrato-v1"
+    },
+    {
+      "name": "fn-eliminar-plantilla-contrato-v1",
+      "entrypoint": "./cmd/fn-eliminar-plantilla-contrato-v1"
+    },
+    {
+      "name": "fn-aprobar-plantilla-contrato-v1",
+      "entrypoint": "./cmd/fn-aprobar-plantilla-contrato-v1"
+    },
+    {
+      "name": "fn-previsualizar-plantilla-contrato-v1",
+      "entrypoint": "./cmd/fn-previsualizar-plantilla-contrato-v1"
+    },
+    {
+      "name": "fn-listar-variables-plantilla-contrato-v1",
+      "entrypoint": "./cmd/fn-listar-variables-plantilla-contrato-v1"
+    },
+    {
+      "name": "fn-migrar-plantillas-contrato-v1",
+      "entrypoint": "./cmd/fn-migrar-plantillas-contrato-v1"
     }
   ]
 }

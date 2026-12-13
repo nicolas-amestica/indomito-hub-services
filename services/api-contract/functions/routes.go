@@ -22,6 +22,8 @@ func (r Route) Register(e *echo.Echo, h echo.HandlerFunc) { e.Add(r.Method, r.Lo
 const ContractIDParam = "id-contrato"
 const AmendmentIDParam = "id-anexo"
 const SignedDocumentIDParam = "id-documento-firmado"
+const TemplateIDParam = "id-plantilla"
+const RevisionIDParam = "id-revision"
 
 var CreateRoute = Route{http.MethodPost, "/contratos"}
 var ListRoute = Route{http.MethodGet, "/contratos"}
@@ -39,6 +41,15 @@ var FinalizeSignedDocumentRoute = Route{http.MethodPost, "/contratos/{" + Contra
 var ListSignedDocumentsRoute = Route{http.MethodGet, "/contratos/{" + ContractIDParam + "}/documentos-firmados"}
 var SignedDocumentPDFRoute = Route{http.MethodGet, "/contratos/{" + ContractIDParam + "}/documento-firmado/pdf"}
 var SignedDocumentVersionPDFRoute = Route{http.MethodGet, "/contratos/{" + ContractIDParam + "}/documentos-firmados/{" + SignedDocumentIDParam + "}/pdf"}
+var CreateTemplateRoute = Route{http.MethodPost, "/plantillas-contrato"}
+var ListTemplatesRoute = Route{http.MethodGet, "/plantillas-contrato"}
+var GetTemplateRoute = Route{http.MethodGet, "/plantillas-contrato/{" + TemplateIDParam + "}/revisiones/{" + RevisionIDParam + "}"}
+var UpdateTemplateRoute = Route{http.MethodPut, "/plantillas-contrato/{" + TemplateIDParam + "}"}
+var DeleteTemplateRoute = Route{http.MethodDelete, "/plantillas-contrato/{" + TemplateIDParam + "}/revisiones/{" + RevisionIDParam + "}"}
+var PreviewTemplateRoute = Route{http.MethodPost, "/plantillas-contrato/{" + TemplateIDParam + "}/revisiones/{" + RevisionIDParam + "}/preview"}
+var ApproveTemplateRoute = Route{http.MethodPost, "/plantillas-contrato/{" + TemplateIDParam + "}/revisiones/{" + RevisionIDParam + "}/aprobar"}
+var TemplateVariablesRoute = Route{http.MethodGet, "/plantillas-contrato:variables"}
+var MigrateTemplatesRoute = Route{http.MethodPost, "/plantillas-contrato:migrar"}
 
 type RegisterFunc func(*echo.Echo, *App, *zap.Logger)
 

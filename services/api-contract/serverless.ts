@@ -13,6 +13,16 @@ import {
 const DDB_STACK = `indomito-hub-infra-ddb-${STAGE}`;
 const TABLE_ARN = `\${cf:${DDB_STACK}.ProgramasTableArn}`;
 const TABLE_NAME = `\${cf:${DDB_STACK}.ProgramasTableName}`;
+const tablePolicy = (...actions: string[]) => ({
+  Effect: "Allow" as const,
+  Action: actions.map((action) => `dynamodb:${action}`),
+  Resource: TABLE_ARN,
+});
+const templateReadPolicy = tablePolicy("GetItem");
+const templateQueryPolicy = tablePolicy("Query");
+// TransactWriteItems no se autoriza por sí misma: IAM evalúa las operaciones internas de cada transacción.
+const templateTransactPolicy = tablePolicy("PutItem", "UpdateItem", "DeleteItem", "ConditionCheckItem");
+
 // La integración financiera se habilita primero en DEV; no modifica el flujo PRD.
 const paymentPolicies = STAGE === "dev" ? [
   { Effect: "Allow" as const, Action: ["dynamodb:PutItem"], Resource: `\${cf:${DDB_STACK}.PagosTableArn}` },
@@ -151,6 +161,15 @@ const endpoints: GoHttpEndpoint[] = [
   { name: "fn-listar-contratos-firmados-v1", method: "GET", path: "/contratos/{id-contrato}/documentos-firmados", public: false, memorySize: 128, timeout: 8, description: "Lista el historial firmado", policies: [dynamodbReadPolicy(TABLE_ARN)] },
   { name: "fn-obtener-contrato-firmado-v1", method: "GET", path: "/contratos/{id-contrato}/documento-firmado/pdf", public: false, memorySize: 128, timeout: 8, description: "Entrega el contrato firmado vigente", policies: [dynamodbReadPolicy(TABLE_ARN), documentReadPolicy] },
   { name: "fn-obtener-version-contrato-firmado-v1", method: "GET", path: "/contratos/{id-contrato}/documentos-firmados/{id-documento-firmado}/pdf", public: false, memorySize: 128, timeout: 8, description: "Entrega una version historica firmada", policies: [dynamodbReadPolicy(TABLE_ARN), documentReadPolicy] },
+  { name: "fn-crear-plantilla-contrato-v1", method: "POST", path: "/plantillas-contrato", public: false, memorySize: 128, timeout: 8, description: "Crea una revision completa de plantilla contractual", policies: [templateTransactPolicy] },
+  { name: "fn-listar-plantillas-contrato-v1", method: "GET", path: "/plantillas-contrato", public: false, memorySize: 128, timeout: 8, description: "Lista revisiones de una plantilla contractual", policies: [templateQueryPolicy] },
+  { name: "fn-obtener-plantilla-contrato-v1", method: "GET", path: "/plantillas-contrato/{id-plantilla}/revisiones/{id-revision}", public: false, memorySize: 128, timeout: 8, description: "Obtiene una revision contractual", policies: [templateReadPolicy] },
+  { name: "fn-actualizar-plantilla-contrato-v1", method: "PUT", path: "/plantillas-contrato/{id-plantilla}", public: false, memorySize: 128, timeout: 8, description: "Crea una nueva revision con concurrencia optimista", policies: [templateReadPolicy, templateTransactPolicy] },
+  { name: "fn-eliminar-plantilla-contrato-v1", method: "DELETE", path: "/plantillas-contrato/{id-plantilla}/revisiones/{id-revision}", public: false, memorySize: 128, timeout: 8, description: "Elimina una revision borrador sin referencias", policies: [templateReadPolicy, templateQueryPolicy, templateTransactPolicy] },
+  { name: "fn-aprobar-plantilla-contrato-v1", method: "POST", path: "/plantillas-contrato/{id-plantilla}/revisiones/{id-revision}/aprobar", public: false, memorySize: 128, timeout: 8, description: "Aprueba una revision y actualiza su cabeza", policies: [templateReadPolicy, templateTransactPolicy] },
+  { name: "fn-previsualizar-plantilla-contrato-v1", method: "POST", path: "/plantillas-contrato/{id-plantilla}/revisiones/{id-revision}/preview", public: false, memorySize: 512, timeout: 20, description: "Genera un PDF borrador de una revision sin publicarla", policies: [templateReadPolicy] },
+  { name: "fn-listar-variables-plantilla-contrato-v1", method: "GET", path: "/plantillas-contrato:variables", public: false, memorySize: 128, timeout: 8, description: "Lista el catalogo versionado de variables", policies: [] },
+  { name: "fn-migrar-plantillas-contrato-v1", method: "POST", path: "/plantillas-contrato:migrar", public: false, memorySize: 128, timeout: 10, description: "Migra plantillas iniciales sin sobrescribir cambios", policies: [templateReadPolicy, templateTransactPolicy] },
 ];
 
 module.exports = buildGoServiceServerless(ApiServices.Contract, endpoints, {

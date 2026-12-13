@@ -43,10 +43,20 @@ var courierTTF []byte
 //go:embed assets/CourierNew-Bold.ttf
 var courierBoldTTF []byte
 
+type layoutEvent struct {
+	Page int
+	Kind string
+	Text string
+	X    float64
+	Y    float64
+}
+
 type contractPDF struct {
 	pdf     *gopdf.GoPdf
 	y       float64
 	preview bool
+	page    int
+	events  []layoutEvent
 }
 
 // contentWidth devuelve el ancho disponible para contenido.
@@ -56,14 +66,54 @@ func contentWidth() float64 {
 
 // ComposePDF genera los bytes de un contrato PDF a partir del contenido.
 func ComposePDF(c domain.Content, preview bool) ([]byte, error) {
+	return composePDF(c, preview, buildClauses(c))
+}
+
+// ComposePDFRevision genera un PDF usando exclusivamente las cláusulas de una revisión fijada.
+func ComposePDFRevision(c domain.Content, revision domain.TemplateRevision, preview bool) ([]byte, error) {
+	pdf, _, err := composePDFRevisionWithLayout(c, revision, preview)
+	return pdf, err
+}
+
+func composePDFRevisionWithLayout(c domain.Content, revision domain.TemplateRevision, preview bool) ([]byte, []layoutEvent, error) {
+	if err := domain.ValidateTemplateRevision(revision); err != nil {
+		return nil, nil, fmt.Errorf("revision de plantilla invalida: %w", err)
+	}
+	if revision.PaymentMode != c.EffectivePaymentMode() {
+		return nil, nil, fmt.Errorf("la modalidad de la revision no coincide con el contrato")
+	}
+	clauses := make([]clause, 0, len(revision.Clauses))
+	for _, stored := range revision.OrderedClauses() {
+		text, err := renderTemplateClause(stored.Content, c)
+		if err != nil {
+			return nil, nil, fmt.Errorf("renderizar clausula %s: %w", stored.ID, err)
+		}
+		clauses = append(clauses, clause{number: stored.Order, title: stored.Title, text: text})
+	}
+	general := ""
+	if strings.TrimSpace(revision.Preamble) != "" {
+		var err error
+		if general, err = renderTemplateClause(revision.Preamble, c); err != nil {
+			return nil, nil, fmt.Errorf("renderizar comparecencia: %w", err)
+		}
+	}
+	return composePDFWithLayout(c, preview, clauses, general)
+}
+
+func composePDF(c domain.Content, preview bool, clauses []clause) ([]byte, error) {
+	pdf, _, err := composePDFWithLayout(c, preview, clauses, "")
+	return pdf, err
+}
+
+func composePDFWithLayout(c domain.Content, preview bool, clauses []clause, general string) ([]byte, []layoutEvent, error) {
 	p := &gopdf.GoPdf{}
 	p.Start(gopdf.Config{PageSize: *gopdf.PageSizeLetter})
 
 	if err := p.AddTTFFontData("courier", courierTTF); err != nil {
-		return nil, fmt.Errorf("no se pudo cargar la fuente regular: %w", err)
+		return nil, nil, fmt.Errorf("no se pudo cargar la fuente regular: %w", err)
 	}
 	if err := p.AddTTFFontData("courier-bold", courierBoldTTF); err != nil {
-		return nil, fmt.Errorf("no se pudo cargar la fuente bold: %w", err)
+		return nil, nil, fmt.Errorf("no se pudo cargar la fuente bold: %w", err)
 	}
 
 	d := &contractPDF{pdf: p, preview: preview}
@@ -77,11 +127,14 @@ func ComposePDF(c domain.Content, preview bool) ([]byte, error) {
 	d.y += 10
 
 	// Datos generales — justificados.
-	d.justifiedParagraph(buildGeneral(c), fontSizeBody)
+	if general == "" {
+		general = buildGeneral(c)
+	}
+	d.justifiedParagraph(general, fontSizeBody)
 	d.y += generalPostGap
 
 	// Cláusulas.
-	for _, clause := range buildClauses(c) {
+	for _, clause := range clauses {
 		if clause.number == 23 && c.Payments.Conditions.RefundPolicyVersion >= 2 {
 			continue // La ratificación se mantiene junto a las firmas, no en una página huérfana.
 		}
@@ -90,6 +143,7 @@ func ComposePDF(c domain.Content, preview bool) ([]byte, error) {
 		d.ensure(clauseH)
 
 		// Título de la cláusula en negrita (tamaño 11).
+		d.events = append(d.events, layoutEvent{Page: d.page, Kind: "clause", Text: clause.title})
 		d.heading(clause.title, fontSizeClauseTitle)
 		// Cuerpo justificado (tamaño 10).
 		d.justifiedParagraph(clause.text, fontSizeBody)
@@ -115,14 +169,149 @@ func ComposePDF(c domain.Content, preview bool) ([]byte, error) {
 
 	bytes, err := p.GetBytesPdfReturnErr()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return bytes, nil
+	return bytes, append([]layoutEvent(nil), d.events...), nil
 }
 
 type clause struct {
 	number      int
 	title, text string
+}
+
+// travelDatesText devuelve la frase de fechas del viaje, considerando fechas por definir.
+func travelDatesText(c domain.Content) string {
+	t := c.Trip
+	if t.DepartureDate == "" && t.ReturnDate == "" {
+		return "con fecha por definir, que será acordada posteriormente por las partes mediante un anexo"
+	}
+	return fmt.Sprintf("con fecha de salida el %s y retorno el %s", displayDateFull(t.DepartureDate), displayDateFull(t.ReturnDate))
+}
+
+// validityNotice devuelve la cláusula de vigencia, considerando fechas por definir.
+func validityNotice(c domain.Content) string {
+	days := c.Payments.Conditions.CancellationNoticeDays
+	if c.Trip.DepartureDate == "" && c.Trip.ReturnDate == "" {
+		return fmt.Sprintf("Las fechas de ejecución del viaje se encuentran por definir y se formalizarán mediante un anexo acordado por las partes. Una vez definidas, cualquier cambio deberá avisarse por escrito con %d días de anticipación a la salida, sin perjuicio de los acuerdos que las partes formalicen y de los derechos legales aplicables.", days)
+	}
+	return fmt.Sprintf("El presente contrato tendrá vigencia únicamente en las fechas estipuladas. Cualquier cambio deberá avisarse por escrito con %d días de anticipación a la salida.", days)
+}
+
+// dueDayNotice devuelve el aviso del día de vencimiento, o vacío si no se pactó.
+func dueDayNotice(c domain.Content) string {
+	i := c.Payments.Installments
+	if i.StartDay > 0 && i.StartYear > 0 {
+		return fmt.Sprintf("El vencimiento será el día %d de cada mes; si un mes no contempla dicho día, vencerá el último día de ese mes, manteniéndose el día originalmente pactado para los meses siguientes.", i.StartDay)
+	}
+	return ""
+}
+
+// discountNotice devuelve el aviso de descuento por pago en efectivo, o vacío si no aplica.
+func discountNotice(c domain.Content) string {
+	if c.Payments.DiscountPercentage > 0 {
+		return fmt.Sprintf("Se aplicará un descuento de %s%% sobre el valor de la cuota única y exclusivamente cuando esta sea pagada en efectivo.", percentage(c.Payments.DiscountPercentage))
+	}
+	return ""
+}
+
+// portalNotice devuelve las instrucciones del portal de pagos, o vacío mientras no se emita.
+func portalNotice(c domain.Content) string {
+	if c.PaymentPortal == nil {
+		return ""
+	}
+	if c.EffectivePaymentMode() == domain.PaymentModeGroup {
+		return fmt.Sprintf("Para consultar y pagar la cuenta grupal, ingrese a %s e identifique el contrato mediante su código de contrato %s y el código de acceso de gira %s. Antes de pagar deberá indicar un correo electrónico válido para recibir el comprobante de pago y la boleta de venta del SII.", c.PaymentPortal.URL, c.PaymentPortal.ContractID, c.PaymentPortal.TripCode)
+	}
+	return fmt.Sprintf("Para consultar y pagar las cuotas individuales, ingrese a %s e identifique al pasajero mediante su RUT y el código del viaje %s. La consulta estará disponible una vez que el Operador complete la puesta en marcha de la cobranza. Antes de pagar deberá indicar un correo electrónico válido para recibir el comprobante de pago y la boleta de venta del SII. El código es de uso del grupo; su eventual reemplazo por seguridad será comunicado por el Operador y no modificará los importes ni vencimientos pactados.", c.PaymentPortal.URL, c.PaymentPortal.TripCode)
+}
+
+// personAt devuelve el representante en la posición indicada (base 1) o marcadores sin información.
+func personAt(rows []domain.Person, position int) domain.Person {
+	if position >= 1 && position <= len(rows) {
+		return rows[position-1]
+	}
+	return domain.Person{}
+}
+
+// templateValues resuelve todas las variables del catálogo para un contrato.
+func templateValues(c domain.Content) map[string]string {
+	p, co, t := c.Payments, c.Payments.Conditions, c.Trip
+	start := monthName(p.Installments.StartMonth)
+	if dates, err := p.Installments.DueDates(); err == nil && len(dates) > 0 {
+		start = displayDate(dates[0] + "T00:00:00Z")
+	}
+	amounts := exactGroupInstallmentAmounts(p.GroupBalance, p.Installments.Quantity)
+	formattedSchedule := make([]string, 0, len(amounts))
+	for index, amount := range amounts {
+		formattedSchedule = append(formattedSchedule, fmt.Sprintf("cuota %d: %s", index+1, money(amount)))
+	}
+	values := map[string]string{
+		"operator.rut":                              formatRUT(fallback(p.BankAccount.HolderDNI)),
+		"operator.representatives":                  people(c.Representatives),
+		"client.representatives":                    people(c.ClientRepresentatives),
+		"institution.name":                          fallback(c.Institution.Name),
+		"institution.course":                        fallback(c.Institution.Course),
+		"institution.address":                       fallback(c.Institution.Address),
+		"trip.city":                                 fallback(t.City),
+		"trip.contractDate":                         displayDate(t.ContractDate),
+		"trip.destination":                          fallback(t.Destination),
+		"trip.departureDate":                        displayDateFull(t.DepartureDate),
+		"trip.returnDate":                           displayDateFull(t.ReturnDate),
+		"trip.departurePoint":                       fallback(t.DeparturePoint),
+		"trip.days":                                 strconv.Itoa(t.Days),
+		"trip.nights":                               strconv.Itoa(t.Nights),
+		"trip.travelDates":                          travelDatesText(c),
+		"trip.validityNotice":                       validityNotice(c),
+		"payments.totalPassengers":                  strconv.Itoa(p.TotalPassengers),
+		"payments.freePassengers":                   strconv.Itoa(p.FreePassengers),
+		"payments.pricePerPerson":                   money(p.PricePerPerson),
+		"payments.totalGroup":                       money(p.TotalGroup),
+		"payments.downPayment":                      money(p.DownPayment),
+		"payments.groupBalance":                     money(p.GroupBalance),
+		"payments.daysBeforePayment":                strconv.Itoa(p.DaysBeforePayment),
+		"payments.maxExchangeRate":                  money(p.MaxExchangeRate),
+		"payments.installments.quantity":            strconv.Itoa(p.Installments.Quantity),
+		"payments.installments.groupValue":          money(p.Installments.GroupInstallmentValue),
+		"payments.installments.groupSchedule":       strings.Join(formattedSchedule, "; "),
+		"payments.installments.individualValue":     money(p.Installments.IndividualInstallmentValue),
+		"payments.installments.startDate":           start,
+		"payments.dueDayNotice":                     dueDayNotice(c),
+		"payments.discountNotice":                   discountNotice(c),
+		"payments.portalNotice":                     portalNotice(c),
+		"conditions.depositPercentageWithFlight":    strconv.Itoa(co.DepositPercentageWithFlight),
+		"conditions.depositPercentageWithoutFlight": strconv.Itoa(co.DepositPercentageWithoutFlight),
+		"conditions.specialProgramDeposit":          money(co.SpecialProgramDeposit),
+		"conditions.daysBeforeFlightBalance":        strconv.Itoa(co.DaysBeforeFlightBalance),
+		"conditions.daysBeforeTerrestrialBalance":   strconv.Itoa(co.DaysBeforeTerrestrialBalance),
+		"conditions.cancellationPenaltyPercentage":  strconv.Itoa(co.CancellationPenaltyPercentage),
+		"conditions.cancellationNoticeDays":         strconv.Itoa(co.CancellationNoticeDays),
+		"conditions.complaintDeadlineDays":          strconv.Itoa(co.ComplaintDeadlineDays),
+	}
+	for position := 1; position <= domain.TemplateRepresentativeSlots; position++ {
+		operator, client := personAt(c.Representatives, position), personAt(c.ClientRepresentatives, position)
+		values[fmt.Sprintf("operator.representatives.%d.name", position)] = strings.ToUpper(fallback(operator.Name))
+		values[fmt.Sprintf("operator.representatives.%d.dni", position)] = formatRUT(fallback(operator.DNI))
+		values[fmt.Sprintf("client.representatives.%d.name", position)] = strings.ToUpper(fallback(client.Name))
+		values[fmt.Sprintf("client.representatives.%d.dni", position)] = formatRUT(fallback(client.DNI))
+	}
+	return values
+}
+
+// renderTemplateClause sustituye las variables de una cláusula o comparecencia con los datos del contrato.
+// Una variable vacía también consume el espacio que la precede para no dejar huecos.
+func renderTemplateClause(template string, c domain.Content) (string, error) {
+	result := template
+	for key, value := range templateValues(c) {
+		token := "{{" + key + "}}"
+		if value == "" {
+			result = strings.ReplaceAll(result, " "+token, "")
+		}
+		result = strings.ReplaceAll(result, token, value)
+	}
+	if strings.Contains(result, "{{") {
+		return "", fmt.Errorf("la clausula contiene una variable sin resolver")
+	}
+	return result, nil
 }
 
 func buildGeneral(c domain.Content) string {
@@ -132,10 +321,7 @@ func buildClauses(c domain.Content) []clause {
 	p := c.Payments
 	co := p.Conditions
 	t := c.Trip
-	travelDates := fmt.Sprintf("con fecha de salida el %s y retorno el %s", displayDateFull(t.DepartureDate), displayDateFull(t.ReturnDate))
-	if t.DepartureDate == "" && t.ReturnDate == "" {
-		travelDates = "con fecha por definir, que será acordada posteriormente por las partes mediante un anexo"
-	}
+	travelDates := travelDatesText(c)
 	start := monthName(p.Installments.StartMonth)
 	if dates, err := p.Installments.DueDates(); err == nil {
 		start = displayDate(dates[0] + "T00:00:00Z")
@@ -149,8 +335,8 @@ func buildClauses(c domain.Content) []clause {
 		}
 		paymentClause = fmt.Sprintf("La modalidad de pago es grupal. Existe una sola cuenta para este contrato. El valor total del grupo es %s. Al momento de la firma se efectuará un abono inicial de %s, quedando un saldo grupal de %s. Dicho saldo será pagado en %d cuotas mensuales (%s), a contar de %s. Cada checkout cobra el monto completo de la primera cuota pendiente.", money(p.TotalGroup), money(p.DownPayment), money(p.GroupBalance), p.Installments.Quantity, strings.Join(formatted, "; "), start)
 	}
-	if p.Installments.StartDay > 0 && p.Installments.StartYear > 0 {
-		paymentClause += fmt.Sprintf(" El vencimiento será el día %d de cada mes; si un mes no contempla dicho día, vencerá el último día de ese mes, manteniéndose el día originalmente pactado para los meses siguientes.", p.Installments.StartDay)
+	if notice := dueDayNotice(c); notice != "" {
+		paymentClause += " " + notice
 	}
 	withdrawalClause := fmt.Sprintf("En caso de que el pasajero, los pasajeros o el grupo completo desista del viaje, perderá automáticamente el %d%% del valor total del viaje como compensación por reservas y gastos operacionales.", co.CancellationPenaltyPercentage)
 	passengerChangeClause := "En la eventualidad de que no se cumpla con la cantidad de pasajeros acordada en el artículo DÉCIMO SÉPTIMO, se deberá cancelar la cantidad total acordada en el artículo anterior. En caso de no alcanzar el monto, se debe avisar con anterioridad al Operador para buscar una solución que implique el cambio del programa."
@@ -158,20 +344,13 @@ func buildClauses(c domain.Content) []clause {
 		withdrawalClause = withdrawalPolicyClause
 		passengerChangeClause = "La baja de uno o más pasajeros no modificará automáticamente el valor de las cuotas de los pasajeros que continúen en el viaje. Para mantener dichos valores, las partes podrán acordar la incorporación de reemplazantes o la adecuación de los servicios contratados. Toda alta, baja, sustitución o modificación de servicios deberá constar en un anexo aprobado por las partes. Los pagos del pasajero saliente no se transferirán automáticamente al reemplazante; las devoluciones se regirán por el artículo VIGÉSIMO PRIMERO."
 	}
-	validityClause := fmt.Sprintf("El presente contrato tendrá vigencia únicamente en las fechas estipuladas. Cualquier cambio deberá avisarse por escrito con %d días de anticipación a la salida.", co.CancellationNoticeDays)
-	if t.DepartureDate == "" && t.ReturnDate == "" {
-		validityClause = fmt.Sprintf("Las fechas de ejecución del viaje se encuentran por definir y se formalizarán mediante un anexo acordado por las partes. Una vez definidas, cualquier cambio deberá avisarse por escrito con %d días de anticipación a la salida, sin perjuicio de los acuerdos que las partes formalicen y de los derechos legales aplicables.", co.CancellationNoticeDays)
-	}
-	if p.DiscountPercentage > 0 {
-		paymentClause += fmt.Sprintf(" Se aplicará un descuento de %s%% sobre el valor de la cuota única y exclusivamente cuando esta sea pagada en efectivo.", percentage(p.DiscountPercentage))
+	validityClause := validityNotice(c)
+	if notice := discountNotice(c); notice != "" {
+		paymentClause += " " + notice
 	}
 	paymentClause += fmt.Sprintf(" El viaje debe estar pagado como máximo %d días antes de la salida. Si el dólar supera %s, el viaje deberá reprogramarse o pagarse la diferencia.", p.DaysBeforePayment, money(p.MaxExchangeRate))
-	if c.PaymentPortal != nil {
-		if c.EffectivePaymentMode() == domain.PaymentModeGroup {
-			paymentClause += fmt.Sprintf(" Para consultar y pagar la cuenta grupal, ingrese a %s e identifique el contrato mediante su código de contrato %s y el código de acceso de gira %s. Antes de pagar deberá indicar un correo electrónico válido para recibir el comprobante de pago y la boleta de venta del SII.", c.PaymentPortal.URL, c.PaymentPortal.ContractID, c.PaymentPortal.TripCode)
-		} else {
-			paymentClause += fmt.Sprintf(" Para consultar y pagar las cuotas individuales, ingrese a %s e identifique al pasajero mediante su RUT y el código del viaje %s. La consulta estará disponible una vez que el Operador complete la puesta en marcha de la cobranza. Antes de pagar deberá indicar un correo electrónico válido para recibir el comprobante de pago y la boleta de venta del SII. El código es de uso del grupo; su eventual reemplazo por seguridad será comunicado por el Operador y no modificará los importes ni vencimientos pactados.", c.PaymentPortal.URL, c.PaymentPortal.TripCode)
-		}
+	if notice := portalNotice(c); notice != "" {
+		paymentClause += " " + notice
 	}
 	rosterClause := "El Operador habilitará a los Representantes o al Pasajero el acceso a un portal en línea para registrar y actualizar la lista de pasajeros del programa. Es responsabilidad exclusiva del Pasajero y de los Representantes mantener dicha lista completa, veraz y al día, con todos los datos exigidos. La lista registrada es la que se presentará en pasos fronterizos y trámites aduaneros. Cualquier omisión, dato faltante o desactualización y sus consecuencias serán de exclusiva responsabilidad del Pasajero y de los Representantes."
 	if co.RefundPolicyVersion >= 2 {
@@ -214,9 +393,12 @@ func buildClauses(c domain.Content) []clause {
 
 func (d *contractPDF) addPage() {
 	d.pdf.AddPage()
+	d.page++
 	d.y = 160
 	pdfbrand.DrawHeader(d.pdf)
+	d.events = append(d.events, layoutEvent{Page: d.page, Kind: "header", Text: "pdfbrand.DrawHeader", X: -8, Y: 0})
 	pdfbrand.DrawFooter(d.pdf)
+	d.events = append(d.events, layoutEvent{Page: d.page, Kind: "footer", Text: "pdfbrand.DrawFooter", X: -15, Y: pdfbrand.FooterTop})
 	if d.preview {
 		_ = d.pdf.SetFont("courier", "", 120)
 		d.pdf.SetTextColor(230, 230, 230)

@@ -201,20 +201,22 @@ type StatusAuditItem struct {
 }
 
 type Contract struct {
-	ID               string            `json:"id" dynamodbav:"id"`
-	ProgramID        string            `json:"programId,omitempty" dynamodbav:"programId,omitempty"`
-	ProgramReference *ProgramReference `json:"programReference,omitempty" dynamodbav:"programReference,omitempty"`
-	Period           string            `json:"period" dynamodbav:"period"`
-	Status           Status            `json:"status" dynamodbav:"status"`
-	Content          Content           `json:"content" dynamodbav:"content"`
-	CreatedAt        string            `json:"createdAt" dynamodbav:"createdAt"`
-	UpdatedAt        string            `json:"updatedAt" dynamodbav:"updatedAt"`
-	Version          int               `json:"version" dynamodbav:"version"`
-	PDFDocument      *PDFDocument      `json:"pdfDocument,omitempty" dynamodbav:"pdfDocument,omitempty"`
-	ApprovedAt       string            `json:"approvedAt,omitempty" dynamodbav:"approvedAt,omitempty"`
-	ApprovedBy       string            `json:"approvedBy,omitempty" dynamodbav:"approvedBy,omitempty"`
-	SignatureStatus  SignatureStatus   `json:"signatureStatus,omitempty" dynamodbav:"signatureStatus,omitempty"`
-	SignedDocument   *SignedDocument   `json:"signedDocument,omitempty" dynamodbav:"signedDocument,omitempty"`
+	ID                 string            `json:"id" dynamodbav:"id"`
+	TemplateID         string            `json:"templateId,omitempty" dynamodbav:"templateId,omitempty"`
+	TemplateRevisionID string            `json:"templateRevisionId,omitempty" dynamodbav:"templateRevisionId,omitempty"`
+	ProgramID          string            `json:"programId,omitempty" dynamodbav:"programId,omitempty"`
+	ProgramReference   *ProgramReference `json:"programReference,omitempty" dynamodbav:"programReference,omitempty"`
+	Period             string            `json:"period" dynamodbav:"period"`
+	Status             Status            `json:"status" dynamodbav:"status"`
+	Content            Content           `json:"content" dynamodbav:"content"`
+	CreatedAt          string            `json:"createdAt" dynamodbav:"createdAt"`
+	UpdatedAt          string            `json:"updatedAt" dynamodbav:"updatedAt"`
+	Version            int               `json:"version" dynamodbav:"version"`
+	PDFDocument        *PDFDocument      `json:"pdfDocument,omitempty" dynamodbav:"pdfDocument,omitempty"`
+	ApprovedAt         string            `json:"approvedAt,omitempty" dynamodbav:"approvedAt,omitempty"`
+	ApprovedBy         string            `json:"approvedBy,omitempty" dynamodbav:"approvedBy,omitempty"`
+	SignatureStatus    SignatureStatus   `json:"signatureStatus,omitempty" dynamodbav:"signatureStatus,omitempty"`
+	SignedDocument     *SignedDocument   `json:"signedDocument,omitempty" dynamodbav:"signedDocument,omitempty"`
 }
 
 // ContractSummary contiene únicamente las columnas necesarias para el listado.
@@ -261,7 +263,7 @@ func (i *Item) RefreshSummary() {
 	i.InstitutionName = i.Content.Institution.Name
 	i.Destination = i.Content.Trip.Destination
 	i.PassengerCount = i.Content.Payments.TotalPassengers
-	i.Contract.SignatureStatus = i.Contract.EffectiveSignatureStatus()
+	i.SignatureStatus = i.EffectiveSignatureStatus()
 }
 
 // Summary construye la respuesta liviana desde los atributos proyectados por el GSI.
@@ -517,11 +519,14 @@ func ValidRUT(value string) bool {
 		}
 	}
 	result := 11 - sum%11
-	expected := strconv.Itoa(result)
-	if result == 11 {
+	var expected string
+	switch result {
+	case 11:
 		expected = "0"
-	} else if result == 10 {
+	case 10:
 		expected = "K"
+	default:
+		expected = strconv.Itoa(result)
 	}
 	return expected == match[2]
 }

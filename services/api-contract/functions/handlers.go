@@ -10,6 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"ind-hub-api-gox-sls-pri-gh/libs/lambdautil"
+	"ind-hub-api-gox-sls-pri-gh/services/api-contract/domain"
+
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
@@ -17,17 +20,17 @@ import (
 	ddbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/labstack/echo/v4"
 	"go.uber.org/zap"
-	"ind-hub-api-gox-sls-pri-gh/libs/lambdautil"
-	"ind-hub-api-gox-sls-pri-gh/services/api-contract/domain"
 )
 
 const pdfGeneratorVersion = "contract-pdf-go-v3"
 
 type CreateRequest struct {
-	ProgramID        string                   `json:"programId"`
-	ProgramReference *domain.ProgramReference `json:"programReference"`
-	Period           string                   `json:"period"`
-	Content          domain.Content           `json:"content"`
+	ProgramID          string                   `json:"programId"`
+	ProgramReference   *domain.ProgramReference `json:"programReference"`
+	Period             string                   `json:"period"`
+	TemplateID         string                   `json:"templateId,omitempty"`
+	TemplateRevisionID string                   `json:"templateRevisionId,omitempty"`
+	Content            domain.Content           `json:"content"`
 }
 type UpdateRequest struct {
 	ProgramID        string                   `json:"programId"`
@@ -38,8 +41,10 @@ type UpdateRequest struct {
 	Version          int                      `json:"version"`
 }
 type PDFRequest struct {
-	Content domain.Content `json:"content"`
-	Preview bool           `json:"preview"`
+	Content            domain.Content `json:"content"`
+	TemplateID         string         `json:"templateId,omitempty"`
+	TemplateRevisionID string         `json:"templateRevisionId,omitempty"`
+	Preview            bool           `json:"preview"`
 }
 
 func register(route Route, handler func(context.Context, events.APIGatewayV2HTTPRequest) (events.APIGatewayV2HTTPResponse, error)) RegisterFunc {
@@ -100,19 +105,52 @@ func HandleCreate(ctx context.Context, req events.APIGatewayV2HTTPRequest) (even
 	if err != nil {
 		return lambdautil.ErrorResponse(req, err)
 	}
+	return createContract(ctx, req, app)
+}
+
+func createContract(ctx context.Context, req events.APIGatewayV2HTTPRequest, app *App) (events.APIGatewayV2HTTPResponse, error) {
 	var body CreateRequest
 	if err := lambdautil.BindJSON(req, &body); err != nil {
 		return lambdautil.ErrorResponse(req, err)
+	}
+	templateID := strings.TrimSpace(body.TemplateID)
+	if templateID == "" {
+		templateID = defaultServiceContractTemplateID
+	}
+	mode := body.Content.EffectivePaymentMode()
+	var revision domain.TemplateRevision
+	if strings.TrimSpace(body.TemplateRevisionID) == "" {
+		head, code, headErr := getTemplateHead(ctx, app, templateID, mode)
+		if headErr != nil {
+			return errorResponse(code, "No existe una plantilla vigente para la modalidad del contrato."), nil
+		}
+		body.TemplateRevisionID = head.RevisionID
+	}
+	revision, code, err := getTemplateRevision(ctx, app, templateID, body.TemplateRevisionID)
+	if err != nil {
+		return errorResponse(code, err.Error()), nil
+	}
+	if revision.Status != domain.TemplateStatusApproved || revision.PaymentMode != mode {
+		return errorResponse(http.StatusConflict, "La revisión no está aprobada o no corresponde a la modalidad."), nil
 	}
 	item, err := domain.NewItem(domain.NewID(), body.ProgramID, body.ProgramReference, body.Period, body.Content, time.Now())
 	if err != nil {
 		return errorResponse(http.StatusBadRequest, err.Error()), nil
 	}
+	item.TemplateID = templateID
+	item.TemplateRevisionID = revision.ID
 	raw, err := attributevalue.MarshalMap(item)
 	if err != nil {
 		return errorResponse(500, err.Error()), nil
 	}
-	_, err = app.DDB.PutItem(ctx, &dynamodb.PutItemInput{TableName: aws.String(app.Config.ProgramsTableName), Item: raw, ConditionExpression: aws.String("attribute_not_exists(pk)")})
+	referenceRaw, err := attributevalue.MarshalMap(map[string]any{"pk": domain.TemplatePK(templateID), "sk": "REFERENCE#" + revision.ID + "#" + item.ID, "entity": "SERVICE_CONTRACT_TEMPLATE_REFERENCE", "contractId": item.ID, "createdAt": item.CreatedAt})
+	if err != nil {
+		return errorResponse(500, err.Error()), nil
+	}
+	_, err = app.DDBTransactions.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []ddbtypes.TransactWriteItem{
+		{Put: &ddbtypes.Put{TableName: aws.String(app.Config.ProgramsTableName), Item: raw, ConditionExpression: aws.String("attribute_not_exists(pk)")}},
+		{Put: &ddbtypes.Put{TableName: aws.String(app.Config.ProgramsTableName), Item: referenceRaw, ConditionExpression: aws.String("attribute_not_exists(pk)")}},
+	}})
 	if err != nil {
 		return errorResponse(500, "No se pudo guardar el contrato."), nil
 	}
@@ -191,6 +229,15 @@ func updateContract(ctx context.Context, req events.APIGatewayV2HTTPRequest, app
 	if err := domain.ValidateContent(body.Content); err != nil {
 		return errorResponse(400, err.Error()), nil
 	}
+	if current.TemplateRevisionID != "" {
+		revision, code, revisionErr := getTemplateRevision(ctx, app, current.TemplateID, current.TemplateRevisionID)
+		if revisionErr != nil {
+			return errorResponse(code, "No se pudo cargar la revisión fijada al contrato."), nil
+		}
+		if revision.PaymentMode != body.Content.EffectivePaymentMode() {
+			return errorResponse(http.StatusConflict, "La modalidad no coincide con la revisión fijada al contrato."), nil
+		}
+	}
 	if body.Status == "" {
 		body.Status = current.Status
 	}
@@ -239,7 +286,18 @@ func updateContract(ctx context.Context, req events.APIGatewayV2HTTPRequest, app
 				return errorResponse(503, "No se pudo emitir el código del viaje."), nil
 			}
 		}
-		pdf, err := ComposePDF(current.Content, false)
+		var pdf []byte
+		if current.TemplateRevisionID != "" {
+			revision, _, revisionErr := getTemplateRevision(ctx, app, current.TemplateID, current.TemplateRevisionID)
+			if revisionErr != nil {
+				return errorResponse(409, "No se pudo cargar la revisión fijada al contrato."), nil
+			}
+			pdf, err = ComposePDFRevision(current.Content, revision, false)
+		} else {
+			// Compatibilidad histórica: contratos previos al versionado conservan texto INDIVIDUAL.
+			current.Content.PaymentMode = domain.PaymentModeIndividual
+			pdf, err = ComposePDF(current.Content, false)
+		}
 		if err != nil {
 			return errorResponse(500, "No se pudo generar el PDF definitivo."), nil
 		}
@@ -317,6 +375,10 @@ func HandleApprovedPDF(ctx context.Context, req events.APIGatewayV2HTTPRequest) 
 }
 
 func HandlePDF(ctx context.Context, req events.APIGatewayV2HTTPRequest) (events.APIGatewayV2HTTPResponse, error) {
+	app, err := GetApp(ctx)
+	if err != nil {
+		return lambdautil.ErrorResponse(req, err)
+	}
 	var body PDFRequest
 	if err := lambdautil.BindJSON(req, &body); err != nil {
 		return lambdautil.ErrorResponse(req, err)
@@ -330,7 +392,28 @@ func HandlePDF(ctx context.Context, req events.APIGatewayV2HTTPRequest) (events.
 	if err := domain.ValidateContent(body.Content); err != nil {
 		return errorResponse(400, err.Error()), nil
 	}
-	pdf, err := ComposePDF(body.Content, body.Preview)
+	var pdf []byte
+	if body.TemplateRevisionID != "" {
+		templateID := strings.TrimSpace(body.TemplateID)
+		if templateID == "" {
+			templateID = defaultServiceContractTemplateID
+		}
+		revision, code, revisionErr := getTemplateRevision(ctx, app, templateID, body.TemplateRevisionID)
+		if revisionErr != nil {
+			return errorResponse(code, revisionErr.Error()), nil
+		}
+		pdf, err = ComposePDFRevision(body.Content, revision, body.Preview)
+	} else {
+		head, code, headErr := getTemplateHead(ctx, app, defaultServiceContractTemplateID, body.Content.EffectivePaymentMode())
+		if headErr != nil {
+			return errorResponse(code, "No existe una plantilla vigente para la modalidad."), nil
+		}
+		revision, code, revisionErr := getTemplateRevision(ctx, app, defaultServiceContractTemplateID, head.RevisionID)
+		if revisionErr != nil {
+			return errorResponse(code, revisionErr.Error()), nil
+		}
+		pdf, err = ComposePDFRevision(body.Content, revision, body.Preview)
+	}
 	if err != nil {
 		return errorResponse(500, "No se pudo generar el PDF."), nil
 	}

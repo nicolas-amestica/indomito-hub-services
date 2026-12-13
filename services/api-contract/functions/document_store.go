@@ -31,7 +31,7 @@ func (s *s3DocumentStore) VerifyPDF(ctx context.Context, key, expectedSHA256 str
 	if err != nil {
 		return fmt.Errorf("leer PDF aprobado: %w", err)
 	}
-	defer result.Body.Close()
+	defer func() { _ = result.Body.Close() }()
 	hash := sha256.New()
 	size, err := io.Copy(hash, result.Body)
 	if err != nil {
@@ -99,7 +99,7 @@ func (s *s3DocumentStore) VerifySignedPDF(ctx context.Context, key, expectedSHA2
 	if err != nil {
 		return fmt.Errorf("leer PDF firmado: %w", err)
 	}
-	defer result.Body.Close()
+	defer func() { _ = result.Body.Close() }()
 	if result.ContentType == nil || *result.ContentType != approvedPDFContentType {
 		return fmt.Errorf("el archivo cargado no declara application/pdf")
 	}
