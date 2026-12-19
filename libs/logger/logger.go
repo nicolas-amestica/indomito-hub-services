@@ -1,6 +1,6 @@
 // Package logger construye el logger estructurado que usan las funciones
 // Lambda del backend. Usa go.uber.org/zap con salida JSON de una sola linea
-// a stdout, que es lo que CloudWatch Logs recolecta desde una funcion
+// a stderr para el logger general, que CloudWatch Logs recolecta desde una funcion
 // provided.al2023. Esta prohibido usar fmt.Println o log.Printf para logging
 // en cualquier parte del backend Go: todo pasa por este paquete.
 //
@@ -26,19 +26,29 @@ type httpStatusError interface {
 	HTTPStatus() int
 }
 
-// New construye un logger de zap con salida JSON a stdout, preconfigurado
+// New construye un logger de zap con salida JSON a stderr, preconfigurado
 // con los tres campos que todo log de una invocacion Lambda debe llevar:
 // el nombre de la funcion, el requestId del evento de API Gateway y el
 // stage de despliegue (dev/prd). Cada handler llama a New una vez al inicio
 // de la invocacion y usa el logger devuelto para todo el resto del log.
 func New(functionName, requestID, stage string) *zap.Logger {
+	return build(true, "stderr").With(
+		zap.String("functionName", functionName),
+		zap.String("requestId", requestID),
+		zap.String("stage", stage),
+	)
+}
+
+func build(diagnostics bool, outputPath string) *zap.Logger {
 	encoderConfig := zap.NewProductionEncoderConfig()
 	encoderConfig.TimeKey = "timestamp"
 	encoderConfig.EncodeTime = zapcore.ISO8601TimeEncoder
 
 	config := zap.NewProductionConfig()
+	config.OutputPaths = []string{outputPath}
 	config.EncoderConfig = encoderConfig
-	config.DisableCaller = false
+	config.DisableCaller = !diagnostics
+	config.DisableStacktrace = !diagnostics
 
 	base, err := config.Build()
 	if err != nil {
@@ -48,11 +58,7 @@ func New(functionName, requestID, stage string) *zap.Logger {
 		base = zap.NewNop()
 	}
 
-	return base.With(
-		zap.String("functionName", functionName),
-		zap.String("requestId", requestID),
-		zap.String("stage", stage),
-	)
+	return base
 }
 
 // WarnOrError registra msg en Warn si err es un error esperado (estado HTTP

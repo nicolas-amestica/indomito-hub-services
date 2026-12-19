@@ -3,6 +3,8 @@ package logger
 import (
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"go.uber.org/zap"
@@ -57,6 +59,51 @@ func TestNew_ReturnsUsableLogger(t *testing.T) {
 	log := New("fn-crear-favorito-v1", "01JQZ8REQUEST", "dev")
 	if log == nil {
 		t.Fatal("New() no deberia devolver nil")
+	}
+}
+
+func TestNew_WritesToStderr(t *testing.T) {
+	outputs := [2]*os.File{}
+	dir := t.TempDir()
+	for i, name := range []string{"stdout", "stderr"} {
+		file, err := os.Create(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := file.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		outputs[i] = file
+	}
+	stdout, stderr := outputs[0], outputs[1]
+	originalStdout, originalStderr := os.Stdout, os.Stderr
+	os.Stdout, os.Stderr = stdout, stderr
+	defer func() { os.Stdout, os.Stderr = originalStdout, originalStderr }()
+
+	const message = "evento sintético"
+	New("fn-test", "request-test", "dev").Info(message)
+
+	unexpected, err := os.ReadFile(stdout.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unexpected) != 0 {
+		t.Errorf("stdout = %q; se esperaba vacío", unexpected)
+	}
+	output, err := os.ReadFile(stderr.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entry struct {
+		Message string `json:"msg"`
+	}
+	if err := json.Unmarshal(output, &entry); err != nil {
+		t.Fatal(err)
+	}
+	if entry.Message != message {
+		t.Errorf("msg = %q, se esperaba %q", entry.Message, message)
 	}
 }
 
