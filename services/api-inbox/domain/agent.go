@@ -447,6 +447,21 @@ func (s *AgentService) generate(ctx context.Context, phone, messageID string, me
 		}
 		state.collected = collected
 	}
+	// Recupera un origen explícito aun cuando en ese turno faltaba el destino.
+	for i := len(messages) - 1; i >= 0; i-- {
+		m := messages[i]
+		if m.Type != MessageTypeCustomer || m.Content == nil || !m.CreatedAt.After(state.collected.QuoteOriginConfirmedAt) {
+			continue
+		}
+		age := s.now().Sub(m.CreatedAt)
+		if age < 0 || age > quoteOriginValidity {
+			continue
+		}
+		if region, city, ok := historicalQuoteOrigin(*m.Content); ok {
+			state.rememberQuoteOrigin(region, city, m.CreatedAt)
+			break
+		}
+	}
 	var history strings.Builder
 	history.WriteString("Historial de WhatsApp en orden cronológico:\n")
 	for _, m := range messages {

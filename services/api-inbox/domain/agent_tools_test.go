@@ -225,6 +225,9 @@ func TestQuoteOriginMustComeFromCustomerEvidence(t *testing.T) {
 		wantRegion string
 		wantCity   string
 	}{
+		{name: "Nogales", message: "Nogales V región", args: map[string]any{"destino": "bariloche", "ciudad": "Nogales"}, wantOK: true, wantRegion: "v", wantCity: "nogales"},
+		{name: "Angol", message: "Soy de Angol Araucanía", args: map[string]any{"destino": "bariloche", "ciudad": "Angol"}, wantOK: true, wantRegion: "ix", wantCity: "angol"},
+		{name: "unknown commune with explicit region", message: "Comuna Central V región", args: map[string]any{"destino": "bariloche", "ciudad": "Central"}, wantOK: true, wantRegion: "v", wantCity: "central"},
 		{name: "rejects invented region", message: "Información de viajes a Bariloche para febrero", args: map[string]any{"destino": "bariloche", "codigoRegion": "viii"}},
 		{name: "accepts explicit roman region", message: "Salimos desde la Región VIII", args: map[string]any{"destino": "bariloche", "codigoRegion": "v"}, wantOK: true, wantRegion: "viii"},
 		{name: "accepts reversed roman region", message: "El curso es de la VIII Región", args: map[string]any{"destino": "bariloche", "codigoRegion": "v"}, wantOK: true, wantRegion: "viii"},
@@ -397,5 +400,21 @@ func TestHandoffToolRejectsStaleHumanRequest(t *testing.T) {
 	result, silent, err = toolbox.execute(context.Background(), "56911112222", "wamid-2", "sin_respuesta", map[string]any{"motivo": "Cliente solicita atención humana."}, state)
 	if err != nil || !silent || state.derivation == nil || result["derivado"] != true {
 		t.Fatalf("expected current handoff to be accepted: result=%v silent=%v derivation=%v err=%v", result, silent, state.derivation, err)
+	}
+}
+
+func TestHistoricalQuoteOrigin(t *testing.T) {
+	for message, expected := range map[string]string{
+		"Tienes destino Bariloche saliendo de Rancagua?": "rancagua",
+		"Bariloche saliendo desde Rancagua":              "rancagua",
+		"Me interesa soy de Angol y en enero":            "angol",
+		"Somos de Nogales y queremos Puerto Varas":       "nogales",
+		"Queremos viajar a Puerto Varas":                 "",
+		"Soy de un colegio que viaja a Pucón":            "",
+	} {
+		_, city, ok := historicalQuoteOrigin(message)
+		if city != expected || ok != (expected != "") {
+			t.Errorf("historicalQuoteOrigin(%q) = %q, %t", message, city, ok)
+		}
 	}
 }

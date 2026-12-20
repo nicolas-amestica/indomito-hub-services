@@ -301,7 +301,7 @@ func (s *agentExecutionState) mergeQuote(args map[string]any, now time.Time) {
 
 func (s *agentExecutionState) rememberQuoteOrigin(region, city string, now time.Time) {
 	mergeCollectedString(&s.collected.Region, region, &s.collectedDirty)
-	mergeCollectedString(&s.collected.City, city, &s.collectedDirty)
+	s.collected.City = city
 	s.collected.QuoteOriginConfirmedAt = now
 	s.collectedDirty = true
 }
@@ -316,7 +316,6 @@ func (s *agentExecutionState) confirmQuoteOrigin(args map[string]any, now time.T
 	if destination == "camboriu" || destination == "brasil" {
 		args["codigoRegion"] = "brasil"
 		args["ciudad"] = ""
-		s.mergeQuote(args, now)
 		return true
 	}
 	if region, city, confirmed := quoteOriginFromCustomer(s.currentCustomerTurn, stringArg(args, "ciudad")); confirmed {
@@ -371,12 +370,29 @@ var budgetRegionByCity = map[string]string{
 	"arica": "xv", "putre": "xv", "alto_hospicio": "i", "iquique": "i", "pica": "i", "huara": "i", "camina": "i",
 	"antofagasta": "ii", "calama": "ii", "mejillones": "ii", "tocopilla": "ii", "san_pedro_de_atacama": "ii",
 	"copiapo": "iii", "vallenar": "iii", "la_serena": "iv", "coquimbo": "iv", "ovalle": "iv", "illapel": "iv", "los_vilos": "iv",
-	"valparaiso": "v", "vina_del_mar": "v", "vina": "v", "quilpue": "v", "villa_alemana": "v", "san_felipe": "vi", "los_andes": "vi",
+	"valparaiso": "v", "vina_del_mar": "v", "vina": "v", "nogales": "v", "quilpue": "v", "villa_alemana": "v", "san_felipe": "vi", "los_andes": "vi",
 	"rancagua": "vi", "san_fernando": "vi", "curico": "vii", "talca": "vii", "linares": "vii", "chillan": "xvi", "chillan_viejo": "xvi", "san_carlos": "xvi",
-	"concepcion": "viii", "los_angeles": "viii", "temuco": "ix", "villarrica": "ix", "pucon": "ix", "valdivia": "xiv", "lago_ranco": "xiv", "futrono": "xiv", "rio_bueno": "xiv", "la_union": "xiv",
+	"concepcion": "viii", "los_angeles": "viii", "angol": "ix", "temuco": "ix", "villarrica": "ix", "pucon": "ix", "valdivia": "xiv", "lago_ranco": "xiv", "futrono": "xiv", "rio_bueno": "xiv", "la_union": "xiv",
 	"osorno": "x", "puerto_montt": "x", "castro": "x", "ancud": "x", "puerto_varas": "x", "frutillar": "x", "fresia": "x",
 	"coyhaique": "xi", "puerto_aysen": "xi", "aysen": "xi", "chile_chico": "xi", "cochrane": "xi", "puerto_cisnes": "xi", "cisnes": "xi", "lago_verde": "xi", "tortel": "xi", "caleta_tortel": "xi", "rio_ibanez": "xi",
 	"puerto_natales": "xii", "punta_arenas": "xii", "santiago": "rm", "maipu": "rm", "puente_alto": "rm", "nunoa": "rm", "las_condes": "rm", "providencia": "rm", "vitacura": "rm", "la_florida": "rm", "penalolen": "rm", "huechuraba": "rm", "recoleta": "rm", "independencia": "rm", "estacion_central": "rm", "cerrillos": "rm", "pudahuel": "rm", "quilicura": "rm", "colina": "rm", "lampa": "rm", "melipilla": "rm", "talagante": "rm", "san_bernardo": "rm", "la_pintana": "rm", "el_bosque": "rm", "la_granja": "rm", "san_miguel": "rm",
+}
+
+// Limita la evidencia histórica a una declaración directa de procedencia.
+var explicitQuoteOrigin = regexp.MustCompile(`(?:^|_)(?:soy_de|somos_de|(?:salimos|saliendo)_(?:desde|de))_([a-z0-9]+(?:_[a-z0-9]+){0,4})`)
+
+func historicalQuoteOrigin(message string) (string, string, bool) {
+	match := explicitQuoteOrigin.FindStringSubmatch(normalizeQuoteEvidence(message))
+	if len(match) != 2 {
+		return "", "", false
+	}
+	city := ""
+	for candidate := range budgetRegionByCity {
+		if strings.HasPrefix(match[1]+"_", candidate+"_") && len(candidate) > len(city) {
+			city = candidate
+		}
+	}
+	return budgetRegionByCity[city], city, city != ""
 }
 
 var quoteEvidenceCleanupPattern = regexp.MustCompile(`[^a-z0-9_]+`)
@@ -409,6 +425,13 @@ func quoteOriginFromCustomer(message, requestedCity string) (string, string, boo
 	if city != "" && containsQuoteEvidence(text, city) {
 		region := budgetRegionByCity[city]
 		if region == "" {
+			for _, entry := range quoteRegionEvidence {
+				for _, alias := range entry.aliases {
+					if containsQuoteEvidence(text, alias) {
+						return entry.region, city, true
+					}
+				}
+			}
 			region = "unknown"
 		}
 		return region, city, true
@@ -754,10 +777,11 @@ func (t *AgentToolbox) listMeetings(ctx context.Context, startDate, endDate, exc
 	if err != nil {
 		return nil, err
 	}
+	weekdayNames := [...]string{"domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"}
 	availability := map[string]any{}
 	for day := start; !day.After(end); day = day.AddDate(0, 0, 1) {
 		date := day.Format("2006-01-02")
-		availability[date] = map[string]any{"diaHabil": t.isWorkday(day), "esFestivo": isChileanHoliday(day), "horariosDisponibles": t.availableSlots(day, events, excludeID)}
+		availability[date] = map[string]any{"diaSemana": weekdayNames[day.Weekday()], "diaHabil": t.isWorkday(day), "esFestivo": isChileanHoliday(day), "horariosDisponibles": t.availableSlots(day, events, excludeID)}
 	}
 	return map[string]any{"reuniones": t.safeEvents(events), "disponibilidadPorDia": availability}, nil
 }
