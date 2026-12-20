@@ -377,12 +377,17 @@ func (d *DynamoDB) transitionFacts(ctx context.Context, pk string, current domai
 		if !validOpaqueRef(current.Claimant) || !validOpaqueRef(current.Scope.Subject) || !validOpaqueRef(current.Scope.Trip) {
 			return facts, time.Time{}, nil, privacy.NotFound
 		}
-		if err := load(transitionAuthorityKey(current), &facts.Authority); err != nil {
-			if err == privacy.Conflict {
-				err = privacy.NotFound
-			}
+		primary := transitionAuthorityKey(current)
+		row, err := d.get(ctx, primary)
+		if err != nil {
 			return facts, time.Time{}, nil, err
 		}
+		record, ok := decodeAuthority(text(row, "payload"))
+		if !ok {
+			return facts, time.Time{}, nil, privacy.NotFound
+		}
+		facts.Authority = record
+		guards = append(guards, d.transitionGuard(primary, "payload", row["payload"]))
 	}
 	return facts, evidence.ExpiresAt, guards, nil
 }

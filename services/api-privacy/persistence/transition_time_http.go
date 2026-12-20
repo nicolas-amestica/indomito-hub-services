@@ -78,7 +78,7 @@ func newHTTPTransitionTimeSource(endpoint string, roots *x509.CertPool, dial fun
 		},
 	}
 
-	return func(ctx context.Context) (earliest time.Time, latest time.Time, resultErr error) {
+	return func(ctx context.Context) (time.Time, time.Time, error) {
 		started := time.Now()
 		var random [32]byte
 		if _, err := rand.Read(random[:]); err != nil {
@@ -97,18 +97,9 @@ func newHTTPTransitionTimeSource(endpoint string, roots *x509.CertPool, dial fun
 		if err != nil {
 			return time.Time{}, time.Time{}, privacy.Unavailable
 		}
-		defer func() {
-			if err := response.Body.Close(); err != nil {
-				earliest, latest, resultErr = time.Time{}, time.Time{}, privacy.Unavailable
-			}
-		}()
-		contentType, _, mediaErr := mime.ParseMediaType(response.Header.Get("Content-Type"))
-		if response.StatusCode != http.StatusOK || mediaErr != nil || contentType != "application/json" {
-			return time.Time{}, time.Time{}, privacy.Unavailable
-		}
-		data, err := io.ReadAll(io.LimitReader(response.Body, maxTransitionTimeBody+1))
-		if err != nil || len(data) > maxTransitionTimeBody {
-			return time.Time{}, time.Time{}, privacy.Unavailable
+		data, err := readTransitionTimeResponse(response)
+		if err != nil {
+			return time.Time{}, time.Time{}, err
 		}
 		earliest, latest, ok := decodeTransitionTime(data, nonce)
 		elapsed := time.Since(started)
@@ -118,6 +109,23 @@ func newHTTPTransitionTimeSource(endpoint string, roots *x509.CertPool, dial fun
 		}
 		return earliest, latest, nil
 	}, nil
+}
+
+func readTransitionTimeResponse(response *http.Response) (data []byte, resultErr error) {
+	defer func() {
+		if err := response.Body.Close(); err != nil {
+			data, resultErr = nil, privacy.Unavailable
+		}
+	}()
+	contentType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
+	if response.StatusCode != http.StatusOK || err != nil || contentType != "application/json" {
+		return nil, privacy.Unavailable
+	}
+	data, err = io.ReadAll(io.LimitReader(response.Body, maxTransitionTimeBody+1))
+	if err != nil || len(data) > maxTransitionTimeBody {
+		return nil, privacy.Unavailable
+	}
+	return data, nil
 }
 
 func decodeTransitionTime(data []byte, nonce string) (time.Time, time.Time, bool) {

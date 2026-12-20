@@ -104,10 +104,20 @@ func TestDynamoDBLocalTransitions(t *testing.T) {
 		return row
 	}
 	actor, claimant := ref(), ref()
+	session := domain.ReadSession{Actor: actor, ID: ref(), Version: 1, Kind: domain.ReadOperator}
+	credential := key("READ_SESSION#"+string(session.ID), "CURRENT")
+	credential["actor"] = stringValue(string(actor))
+	permission := key("ACTOR#"+string(actor), "READ_PERMISSION")
+	for _, row := range []item{credential, permission} {
+		row["kind"], row["version"] = stringValue(string(session.Kind)), number(session.Version)
+		row["expiresAt"] = timestamp(now.Add(time.Hour))
+		put(row)
+	}
 	scope := privacy.Scope{Subject: ref(), Trip: ref()}
 	authority := privacy.AuthorityRecord{
 		Actor: claimant, Scope: scope, Kind: privacy.LegalRepresentative, Version: 1, Evidence: ref(),
 		ValidFrom: now, ExpiresAt: now.Add(time.Hour), Rights: []privacy.Right{privacy.Access},
+		Purposes: []privacy.Purpose{},
 	}
 	authorityKey := transitionAuthorityKey(domain.RequestSnapshot{Claimant: claimant, Scope: scope})
 	put(payload(authorityKey, authority))
@@ -166,6 +176,18 @@ func TestDynamoDBLocalTransitions(t *testing.T) {
 			t.Fatalf("unexpected transition result for %s: %v", action, err)
 		}
 	}
+	checkUndecidedRead := func(c testCase, state privacy.RequestState, version uint64) {
+		t.Helper()
+		view, err := store.ReadRequest(ctx, c.id, session)
+		if err != nil || view.State != state || view.Version != version || view.Decision != "" || !view.ReceivedAt.Equal(now) {
+			t.Fatalf("read after transition to %s: unexpected projection or error %v", state, err)
+		}
+		data, err := json.Marshal(view)
+		var fields map[string]json.RawMessage
+		if err != nil || json.Unmarshal(data, &fields) != nil || fields["decision"] != nil {
+			t.Fatalf("read after transition to %s must omit decision from JSON", state)
+		}
+	}
 
 	c := intake()
 	primary := key(c.pk, "CASE")
@@ -200,10 +222,32 @@ func TestDynamoDBLocalTransitions(t *testing.T) {
 		t.Fatal("concurrent commands did not produce exactly one transition")
 	}
 	afterBegin := get(primary)
+	checkUndecidedRead(c, privacy.Verifying, 2)
 	verify := inputFor(c, domain.Verify, 2)
 	evidenceKey := key(c.pk, "TRANSITION_EVIDENCE#"+string(verify.EvidenceRef))
 	manifestKey := key(c.pk, "COVERAGE_MANIFEST")
 	permissionKey := transitionPermissionKey(actor, domain.Verify)
+
+	t.Run("malformed authority blocks verification", func(t *testing.T) {
+		original := get(authorityKey)
+		t.Cleanup(func() { put(original) })
+		before := get(primary)
+		decisionKey := key(c.pk, "TRANSITION_DECISION")
+		beforeDecision := get(decisionKey)
+		for name, data := range malformedAuthorityPayloads(text(original, "payload")) {
+			invalid := maps.Clone(original)
+			invalid["payload"] = stringValue(data)
+			put(invalid)
+			view, err := apply(store, c, verify, ref())
+			if err != privacy.NotFound || view != (domain.RequestView{}) {
+				t.Fatalf("%s: expected absent authority, got %v", name, err)
+			}
+		}
+		if !reflect.DeepEqual(before, get(primary)) || !reflect.DeepEqual(beforeDecision, get(decisionKey)) ||
+			len(get(key(c.pk, "TRANSITION_RESULT#3"))) != 0 {
+			t.Fatal("malformed authority mutated the case, decision slot, or result")
+		}
+	})
 
 	for _, tc := range []struct {
 		name    string
@@ -403,6 +447,7 @@ func TestDynamoDBLocalTransitions(t *testing.T) {
 	if err != nil || view.State != privacy.InReview || view.Version != 3 {
 		t.Fatalf("restart failed to recover the exact result: %v", err)
 	}
+	checkUndecidedRead(c, privacy.InReview, 3)
 	if _, err := apply(restarted, c, verify, ref()); err != privacy.Conflict {
 		t.Fatalf("another attempt replayed the result: %v", err)
 	}
@@ -423,6 +468,7 @@ func TestDynamoDBLocalTransitions(t *testing.T) {
 	if view, err := apply(adapter, c, start, ref()); err != nil || view.Version != 4 || view.State != privacy.Executing {
 		t.Fatalf("consistent read failed to confirm the lost reply: %v", err)
 	}
+	checkUndecidedRead(c, privacy.Executing, 4)
 
 	final := get(primary)
 	for _, field := range []string{"receivedAt", "deadlinePolicyVersion", "deadlineEscalation", "dueAt", "alertAt"} {
