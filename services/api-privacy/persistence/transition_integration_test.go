@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"net/http"
 	"reflect"
 	"strings"
 	"sync"
@@ -330,17 +331,73 @@ func TestDynamoDBLocalTransitions(t *testing.T) {
 	}
 
 	operation := ref()
-	loser := &transitionClient{DynamoClient: client, loseReply: true, blockReads: true}
-	adapter, err := NewDynamoDBWithTransitionTime(loser, table, syntheticTransitionTime)
+	endpoint, roots := trustedTimeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		nonce := readTimeNonce(t, r)
+		at := time.Now().UTC()
+		writeTimeReply(w, nonce, at, at)
+	})
+	options := client.Options()
+	restarted, err := OpenDynamoDBWithTransitionTime(aws.Config{
+		Region: options.Region, Credentials: options.Credentials, BaseEndpoint: options.BaseEndpoint, HTTPClient: options.HTTPClient,
+	}, table, endpoint, roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("replaced private token blocks projection", func(t *testing.T) {
+		paused, resume := make(chan struct{}), make(chan struct{})
+		release := sync.OnceFunc(func() { close(resume) })
+		defer release()
+		hooked := &transitionClient{DynamoClient: restarted.client, beforeProjection: func() {
+			close(paused)
+			<-resume
+		}}
+		adapter, err := NewDynamoDBWithTransitionTime(hooked, table, restarted.transitionTime)
+		if err != nil {
+			t.Fatal(err)
+		}
+		type outcome struct {
+			view domain.RequestView
+			err  error
+		}
+		done := make(chan outcome, 1)
+		go func() {
+			view, err := apply(adapter, c, verify, operation)
+			done <- outcome{view, err}
+		}()
+		select {
+		case <-paused:
+		case result := <-done:
+			t.Fatalf("transition exited before projection: %v", result.err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		decisionKey := key(c.pk, "TRANSITION_DECISION")
+		oldToken := text(get(decisionKey), "token")
+		if oldToken == "" {
+			t.Fatal("missing private decision at projection barrier")
+		}
+		replacement := maps.Clone(decisionKey)
+		replacement["token"] = stringValue(string(ref()))
+		put(replacement)
+		release()
+		result := <-done
+		if result.err != privacy.Conflict || result.view != (domain.RequestView{}) {
+			t.Fatalf("replaced token allowed projection: %v", result.err)
+		}
+		if !reflect.DeepEqual(get(primary), afterBegin) ||
+			!reflect.DeepEqual(get(decisionKey), replacement) ||
+			len(get(key(c.pk, "TRANSITION_RESULT#3"))) != 0 ||
+			len(get(key("OUTBOX#PRIVACY", oldToken))) != 0 {
+			t.Fatal("stale projection changed persisted data")
+		}
+	})
+	loser := &transitionClient{DynamoClient: restarted.client, loseReply: true, blockReads: true}
+	adapter, err := NewDynamoDBWithTransitionTime(loser, table, restarted.transitionTime)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if view, err := apply(adapter, c, verify, operation); err != privacy.Unavailable || view != (domain.RequestView{}) {
 		t.Fatalf("unconfirmed operation returned a result: %v", err)
-	}
-	restarted, err := NewDynamoDBWithTransitionTime(client, table, syntheticTransitionTime)
-	if err != nil {
-		t.Fatal(err)
 	}
 	view, err := apply(restarted, c, verify, operation)
 	if err != nil || view.State != privacy.InReview || view.Version != 3 {
