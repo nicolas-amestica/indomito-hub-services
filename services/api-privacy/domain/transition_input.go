@@ -8,7 +8,7 @@ import (
 	"ind-hub-api-gox-sls-pri-gh/libs/privacy"
 )
 
-// TransitionType identifica el comando solicitado.
+// TransitionType identifies the requested action.
 type TransitionType string
 
 const (
@@ -22,14 +22,14 @@ const (
 	UpdateResponse    TransitionType = "UPDATE_RESPONSE"
 )
 
-// TransitionInput contiene únicamente los campos del comando HTTP.
+// TransitionInput contains the fields of the HTTP command.
 type TransitionInput struct {
 	Type            TransitionType `json:"type"`
 	ExpectedVersion uint64         `json:"expectedVersion"`
 	EvidenceRef     privacy.Ref    `json:"evidenceRef,omitempty"`
 }
 
-// DecodeTransition lee un objeto JSON estricto desde un cuerpo acotado por el llamador.
+// DecodeTransition reads a strict JSON object from a body bounded by the caller.
 func DecodeTransition(body io.Reader) (TransitionInput, error) {
 	decoder := json.NewDecoder(body)
 	start, err := decoder.Token()

@@ -70,7 +70,8 @@ func TestDynamoDBLocalEndpointGuard(t *testing.T) {
 	}
 }
 
-func TestDynamoDBLocalIntake(t *testing.T) {
+func localDynamoTable(t *testing.T) (context.Context, *dynamodb.Client, string) {
+	t.Helper()
 	endpoint := os.Getenv("DYNAMODB_LOCAL_ENDPOINT")
 	if endpoint == "" {
 		t.Skip("DYNAMODB_LOCAL_ENDPOINT is unset")
@@ -79,7 +80,7 @@ func TestDynamoDBLocalIntake(t *testing.T) {
 		t.Fatal("DYNAMODB_LOCAL_ENDPOINT must be an HTTP loopback IP and port")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 
 	// No proxy, credential discovery or redirects. Independently constrain
 	// the dialer to the configured endpoint.
@@ -94,7 +95,7 @@ func TestDynamoDBLocalIntake(t *testing.T) {
 		}
 		return dialer.DialContext(ctx, network, address)
 	}}
-	defer transport.CloseIdleConnections()
+	t.Cleanup(transport.CloseIdleConnections)
 	client := dynamodb.New(dynamodb.Options{
 		Region: "us-east-1", BaseEndpoint: aws.String(endpoint),
 		Credentials: aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
@@ -104,7 +105,7 @@ func TestDynamoDBLocalIntake(t *testing.T) {
 			return http.ErrUseLastResponse
 		}},
 	})
-	table := "privacy_intake_" + ulid.Make().String()
+	table := "privacy_test_" + ulid.Make().String()
 	_, err = client.CreateTable(ctx, &dynamodb.CreateTableInput{
 		TableName: &table, BillingMode: types.BillingModePayPerRequest,
 		AttributeDefinitions: []types.AttributeDefinition{{AttributeName: aws.String("PK"), AttributeType: types.ScalarAttributeTypeS}, {AttributeName: aws.String("SK"), AttributeType: types.ScalarAttributeTypeS}},
@@ -116,6 +117,18 @@ func TestDynamoDBLocalIntake(t *testing.T) {
 	if err := dynamodb.NewTableExistsWaiter(client).Wait(ctx, &dynamodb.DescribeTableInput{TableName: &table}, 10*time.Second); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if _, err := client.DeleteTable(cleanupCtx, &dynamodb.DeleteTableInput{TableName: &table}); err != nil {
+			t.Error("could not remove local test table")
+		}
+	})
+	return ctx, client, table
+}
+
+func TestDynamoDBLocalIntake(t *testing.T) {
+	ctx, client, table := localDynamoTable(t)
 	store, err := NewDynamoDB(client, table)
 	if err != nil {
 		t.Fatal(err)

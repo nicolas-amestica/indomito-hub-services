@@ -2,6 +2,7 @@ package persistence
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -326,5 +327,150 @@ func TestReconcileIntakeUsesOriginalDurableWork(t *testing.T) {
 	}
 	if err := restarted.ReconcileIntake(ctx, correlation.ID()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestTransitionRecoversOnlyItsCommittedCommand(t *testing.T) {
+	now := time.Now().UTC().Add(-time.Minute)
+	ref := func() privacy.Ref { return privacy.NewCorrelation().ID() }
+	id, actor, operation, evidence := ref(), ref(), ref(), ref()
+	command := domain.TransitionInput{Type: domain.BeginVerification, ExpectedVersion: 1, EvidenceRef: evidence}
+	receipt, err := json.Marshal(transitionEvidenceRecord{
+		TransitionEvidence: domain.TransitionEvidence{
+			Ref: evidence, RequestID: id, Type: command.Type, RequestVersion: 1,
+		}, ExpiresAt: now.Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decision, committed item
+	var proofFailure string
+	decisions, commits, replayChecks := 0, 0, 0
+	client := testClient{
+		get: func(input *dynamodb.GetItemInput) (*dynamodb.GetItemOutput, error) {
+			if !aws.ToBool(input.ConsistentRead) {
+				t.Fatal("transition used an eventually consistent read")
+			}
+			var row item
+			switch text(input.Key, "SK") {
+			case "TRANSITION#BEGIN_VERIFICATION":
+				row = item{"version": number(1)}
+			case "CASE":
+				row = item{"assignedTo": stringValue(string(actor)), "right": stringValue("ACCESS"),
+					"state": stringValue("RECEIVED"), "version": number(1), "receivedAt": timestamp(now)}
+				if committed != nil {
+					row["state"], row["version"] = stringValue("VERIFYING"), number(2)
+				}
+			case "TRANSITION_EVIDENCE#" + string(evidence):
+				row = item{"payload": stringValue(string(receipt))}
+			case "TRANSITION_RESULT#2":
+				row = committed
+			default:
+				if decision == nil || text(input.Key, "SK") != text(decision, "SK") {
+					t.Fatal("unexpected lookup")
+				}
+				switch proofFailure {
+				case "missing":
+					row = nil
+				case "different":
+					row = item{"token": stringValue(string(ref()))}
+				case "unreadable":
+					return nil, errors.New("synthetic decision read failure")
+				default:
+					row = decision
+				}
+			}
+			return &dynamodb.GetItemOutput{Item: row}, nil
+		},
+		write: func(input *dynamodb.TransactWriteItemsInput) (*dynamodb.TransactWriteItemsOutput, error) {
+			writes := input.TransactItems
+			if len(writes) == 3 {
+				replayChecks++
+				if writes[0].ConditionCheck == nil || writes[1].ConditionCheck == nil || writes[2].ConditionCheck == nil {
+					t.Fatal("replay must check permission, assignment and result without mutation")
+				}
+				return &dynamodb.TransactWriteItemsOutput{}, nil
+			}
+			if len(writes) == 4 && writes[1].ConditionCheck != nil && writes[2].Put != nil {
+				decisions++
+				decision = writes[2].Put.Item
+				return nil, errors.New("synthetic decision reply loss")
+			}
+			commits++
+			if len(writes) != 6 || writes[0].ConditionCheck == nil || writes[1].Update == nil ||
+				writes[2].Put == nil || writes[3].Put == nil || writes[4].ConditionCheck == nil || writes[5].ConditionCheck == nil {
+				t.Fatal("expected a single transaction with guards, case CAS, result and outbox")
+			}
+			committed = writes[2].Put.Item
+			return nil, errors.New("synthetic SDK reply loss")
+		},
+	}
+	store, err := NewDynamoDBWithTransitionTime(client, "test", syntheticTransitionTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply := func(op privacy.Ref) (domain.RequestView, error) {
+		return store.ApplyTransition(context.Background(), id, actor, op, command, privacy.NewCorrelation())
+	}
+	for _, tc := range []struct {
+		name, proof   string
+		before, after time.Duration
+		uncertainty   time.Duration
+		noSource      bool
+		want          privacy.Code
+		writes        int
+	}{
+		{name: "missing source", noSource: true, want: privacy.Unavailable},
+		{name: "clock behind case", before: -time.Second, want: privacy.Unavailable},
+		{name: "uncertain before write", uncertainty: 2 * time.Second, want: privacy.Unavailable},
+		{name: "missing proof", proof: "missing", want: privacy.Unavailable, writes: 1},
+		{name: "different proof", proof: "different", want: privacy.Unavailable, writes: 1},
+		{name: "unreadable proof", proof: "unreadable", want: privacy.Unavailable, writes: 1},
+		{name: "clock regressed after exact read", after: -time.Second, want: privacy.Unavailable, writes: 1},
+		{name: "exact proof after expiry", after: time.Hour, want: privacy.Conflict, writes: 1},
+		{name: "proof window crosses expiry", after: time.Hour - 100*time.Millisecond, uncertainty: 200 * time.Millisecond, want: privacy.Conflict, writes: 1},
+		{name: "uncertain after exact read", after: time.Second, uncertainty: 2 * time.Second, want: privacy.Unavailable, writes: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proofFailure = tc.proof
+			decisions, decision = 0, nil
+			samples := 0
+			store.transitionTime = func(context.Context) (time.Time, time.Time, error) {
+				samples++
+				if samples == 1 {
+					at := now.Add(tc.before)
+					if tc.writes == 0 {
+						return at, at.Add(tc.uncertainty), nil
+					}
+					return at, at, nil
+				}
+				at := now.Add(tc.after)
+				return at, at.Add(tc.uncertainty), nil
+			}
+			if tc.noSource {
+				store.transitionTime = nil
+			}
+			view, err := apply(operation)
+			if err != tc.want || view != (domain.RequestView{}) || decisions != tc.writes || commits != 0 {
+				t.Fatalf("view=%+v error=%v decisions=%d projections=%d", view, err, decisions, commits)
+			}
+		})
+	}
+	proofFailure = ""
+	decisions, decision = 0, nil
+	store.transitionTime = syntheticTransitionTime
+
+	view, err := apply(operation)
+	if err != nil || view.ReceivedAt != now.Round(0) || view.State != privacy.Verifying || view.Version != 2 {
+		t.Fatalf("wrong sealed result: %v", err)
+	}
+	if replay, err := apply(operation); err != nil || replay != view {
+		t.Fatalf("retry did not recover the original result: %v", err)
+	}
+	if view, err := apply(ref()); err != privacy.Conflict || view != (domain.RequestView{}) {
+		t.Fatalf("returned another operation's result: %v", err)
+	}
+	if decisions != 1 || commits != 1 || replayChecks != 2 {
+		t.Fatal("retry repeated an effect or skipped authorization")
 	}
 }
