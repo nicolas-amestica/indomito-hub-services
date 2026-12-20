@@ -18,6 +18,7 @@ use (
 	./services/api-inbox
 	./services/api-meet
 	./services/api-payment
+	./services/api-privacy
 	./services/api-program
 	./services/payment-monitoring
 	./services/payment-receipts
