@@ -1,0 +1,417 @@
+package persistence
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"maps"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/oklog/ulid/v2"
+	"ind-hub-api-gox-sls-pri-gh/libs/privacy"
+	"ind-hub-api-gox-sls-pri-gh/services/api-privacy/domain"
+)
+
+type transitionClient struct {
+	DynamoClient
+	beforeProjection  func()
+	lateDecision      item
+	loseReply         bool
+	loseDecisionReply bool
+	decisionExpiry    time.Time
+	blockReads        bool
+	written           bool
+}
+
+func (c *transitionClient) TransactWriteItems(ctx context.Context, input *dynamodb.TransactWriteItemsInput, options ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	projection := input.TransactItems[1].Update != nil
+	if projection && c.beforeProjection != nil {
+		c.beforeProjection()
+	}
+	if c.lateDecision != nil && input.TransactItems[2].Put != nil && !projection {
+		<-ctx.Done()
+		time.Sleep(time.Until(c.decisionExpiry))
+		maps.Copy(c.lateDecision, input.TransactItems[2].Put.Item)
+		ctx = context.WithoutCancel(ctx)
+	}
+	out, err := c.DynamoClient.TransactWriteItems(ctx, input, options...)
+	if err == nil && (c.loseReply && projection || c.loseDecisionReply && !projection && input.TransactItems[2].Put != nil) {
+		c.written = true
+		return nil, errors.New("synthetic transition reply loss")
+	}
+	return out, err
+}
+
+func (c *transitionClient) GetItem(ctx context.Context, input *dynamodb.GetItemInput, options ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	if c.written && c.blockReads {
+		return nil, errors.New("synthetic confirmation failure")
+	}
+	return c.DynamoClient.GetItem(ctx, input, options...)
+}
+
+func syntheticTransitionTime(context.Context) (time.Time, time.Time, error) {
+	now := time.Now().UTC()
+	return now, now, nil
+}
+
+func TestDynamoDBLocalTransitions(t *testing.T) {
+	ctx, client, table := localDynamoTable(t)
+	store, err := NewDynamoDBWithTransitionTime(client, table, syntheticTransitionTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := func() privacy.Ref { return privacy.NewCorrelation().ID() }
+	now := time.Now().UTC().Add(-time.Minute).Truncate(time.Millisecond)
+	svc, err := domain.NewIntake(store, func() (time.Time, error) { return now, nil },
+		func(privacy.Right, time.Time) domain.DeadlinePolicy {
+			return domain.DeadlinePolicy{Version: 2, DueAfter: 48 * time.Hour, AlertAfter: 24 * time.Hour}
+		}, make([]byte, 32), func(privacy.Ref, privacy.Code) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	put := func(row item) {
+		t.Helper()
+		if _, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: &table, Item: row}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	get := func(primary item) item {
+		t.Helper()
+		row, err := store.get(ctx, primary)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return row
+	}
+	payload := func(primary item, record any) item {
+		t.Helper()
+		row := maps.Clone(primary)
+		data, err := json.Marshal(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row["payload"] = stringValue(string(data))
+		return row
+	}
+	actor, claimant := ref(), ref()
+	scope := privacy.Scope{Subject: ref(), Trip: ref()}
+	authority := privacy.AuthorityRecord{
+		Actor: claimant, Scope: scope, Kind: privacy.LegalRepresentative, Version: 1, Evidence: ref(),
+		ValidFrom: now, ExpiresAt: now.Add(time.Hour), Rights: []privacy.Right{privacy.Access},
+	}
+	authorityKey := transitionAuthorityKey(domain.RequestSnapshot{Claimant: claimant, Scope: scope})
+	put(payload(authorityKey, authority))
+	for _, action := range []domain.TransitionType{domain.BeginVerification, domain.Verify, domain.Start, domain.Deny, domain.DenyUnverified} {
+		row := transitionPermissionKey(actor, action)
+		row["version"] = number(1)
+		put(row)
+	}
+
+	type testCase struct {
+		id privacy.Ref
+		pk string
+	}
+	intake := func() testCase {
+		t.Helper()
+		issued, err := ulid.New(ulid.Timestamp(now), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawKey := "v1_" + issued.String()
+		err = svc.Submit(ctx, domain.IntakeInput{Right: privacy.Access, ContactChannel: "EMAIL", ContactValue: "synthetic@example.test"}, rawKey, privacy.NewCorrelation())
+		if err != nil {
+			t.Fatal(err)
+		}
+		attempt := get(attemptKey(domain.KeyID(sha256.Sum256([]byte(rawKey))), "V1"))
+		id := privacy.Ref(text(attempt, "requestRef"))
+		if id == "" {
+			t.Fatal("intake did not create a case")
+		}
+		pk := "REQUEST#" + string(id)
+		row := get(key(pk, "CASE"))
+		row["assignedTo"], row["claimant"] = stringValue(string(actor)), stringValue(string(claimant))
+		row["subject"], row["trip"] = stringValue(string(scope.Subject)), stringValue(string(scope.Trip))
+		put(row)
+		put(payload(key(pk, "COVERAGE_MANIFEST"), domain.CoverageManifest{RequestID: id, Right: privacy.Access, Version: 1, Complete: true}))
+		return testCase{id, pk}
+	}
+	inputFor := func(c testCase, action domain.TransitionType, version uint64) domain.TransitionInput {
+		t.Helper()
+		input := domain.TransitionInput{Type: action, ExpectedVersion: version, EvidenceRef: ref()}
+		put(payload(key(c.pk, "TRANSITION_EVIDENCE#"+string(input.EvidenceRef)), transitionEvidenceRecord{
+			TransitionEvidence: domain.TransitionEvidence{
+				Ref: input.EvidenceRef, Type: action, RequestID: c.id, RequestVersion: version,
+				ManifestVersion: 1, AuthorityVersion: 1, IdentityVerified: true, DenialCovered: true, NeutralResponse: true,
+			}, ExpiresAt: now.Add(time.Hour),
+		}))
+		return input
+	}
+	apply := func(s *DynamoDB, c testCase, command domain.TransitionInput, op privacy.Ref) (domain.RequestView, error) {
+		return s.ApplyTransition(ctx, c.id, actor, op, command, privacy.NewCorrelation())
+	}
+	requireSuccess := func(c testCase, action domain.TransitionType, version uint64, state privacy.RequestState, decision domain.Decision) {
+		t.Helper()
+		view, err := apply(store, c, inputFor(c, action, version), ref())
+		if err != nil || view.Version != version+1 || view.State != state || view.Decision != decision || !view.ReceivedAt.Equal(now) {
+			t.Fatalf("unexpected transition result for %s: %v", action, err)
+		}
+	}
+
+	c := intake()
+	primary := key(c.pk, "CASE")
+	initial := get(primary)
+	begin := inputFor(c, domain.BeginVerification, 1)
+	first, second := ref(), ref()
+	if _, err := store.ApplyTransition(ctx, c.id, ref(), first, begin, privacy.NewCorrelation()); err != privacy.Forbidden {
+		t.Fatal("unpermitted actor was accepted")
+	}
+
+	var race sync.WaitGroup
+	results := make(chan error, 2)
+	for _, operation := range []privacy.Ref{first, second} {
+		race.Go(func() {
+			_, err := apply(store, c, begin, operation)
+			results <- err
+		})
+	}
+	race.Wait()
+	close(results)
+	successes := 0
+	for err := range results {
+		switch err {
+		case nil:
+			successes++
+		case privacy.Conflict, privacy.Unavailable:
+		default:
+			t.Fatalf("unexpected race error: %v", err)
+		}
+	}
+	if successes != 1 {
+		t.Fatal("concurrent commands did not produce exactly one transition")
+	}
+	afterBegin := get(primary)
+	verify := inputFor(c, domain.Verify, 2)
+	evidenceKey := key(c.pk, "TRANSITION_EVIDENCE#"+string(verify.EvidenceRef))
+	manifestKey := key(c.pk, "COVERAGE_MANIFEST")
+	permissionKey := transitionPermissionKey(actor, domain.Verify)
+
+	for _, tc := range []struct {
+		name    string
+		primary item
+		change  func(item)
+		want    error
+	}{
+		{"evidence", evidenceKey, func(row item) { row["payload"] = stringValue("{}") }, privacy.Conflict},
+		{"manifest", manifestKey, func(row item) { row["payload"] = stringValue("{}") }, privacy.Conflict},
+		{"authority", authorityKey, func(row item) {
+			revoked := authority
+			revoked.Version++
+			revoked.Revoked = true
+			maps.Copy(row, payload(authorityKey, revoked))
+		}, privacy.Conflict},
+		{"permission", permissionKey, func(row item) { row["version"] = number(0) }, privacy.Forbidden},
+		{"assignment", primary, func(row item) { row["assignedTo"] = stringValue(string(ref())) }, privacy.NotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := get(tc.primary)
+			changed := maps.Clone(original)
+			tc.change(changed)
+			hooked := &transitionClient{DynamoClient: client, beforeProjection: func() { put(changed) }}
+			adapter, err := NewDynamoDBWithTransitionTime(hooked, table, syntheticTransitionTime)
+			if err != nil {
+				t.Fatal(err)
+			}
+			view, err := apply(adapter, c, verify, ref())
+			if err != tc.want || view != (domain.RequestView{}) {
+				t.Fatalf("expected rejected concurrent change: %v", err)
+			}
+			after := get(primary)
+			if unsigned(after, "version") != 2 || text(after, "state") != string(privacy.Verifying) ||
+				len(get(key(c.pk, "TRANSITION_RESULT#3"))) != 0 {
+				t.Fatal("rejected transaction mutated the case or wrote a result")
+			}
+			put(original)
+		})
+	}
+
+	for _, tc := range []struct {
+		name      string
+		primary   item
+		setExpiry func(*testing.T, item, time.Time) item
+		want      privacy.Code
+	}{
+		{"evidence expires in flight", evidenceKey, func(t *testing.T, row item, expiry time.Time) item {
+			var evidence transitionEvidenceRecord
+			if err := json.Unmarshal([]byte(text(row, "payload")), &evidence); err != nil {
+				t.Fatal(err)
+			}
+			evidence.ExpiresAt = expiry
+			return payload(evidenceKey, evidence)
+		}, privacy.Conflict},
+		{"authority expires in flight", authorityKey, func(_ *testing.T, _ item, expiry time.Time) item {
+			expiring := authority
+			expiring.ExpiresAt = expiry
+			return payload(authorityKey, expiring)
+		}, privacy.NotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := get(tc.primary)
+			defer put(original)
+			expiry := time.Now().UTC().Add(1500 * time.Millisecond)
+			put(tc.setExpiry(t, original, expiry))
+			late := &transitionClient{DynamoClient: client, lateDecision: make(item), decisionExpiry: expiry}
+			adapter, err := NewDynamoDBWithTransitionTime(late, table, syntheticTransitionTime)
+			if err != nil {
+				t.Fatal(err)
+			}
+			view, err := apply(adapter, c, verify, ref())
+			if err != tc.want || view != (domain.RequestView{}) {
+				t.Fatalf("late decision returned a result or the wrong error: %v", err)
+			}
+			eventID := text(late.lateDecision, "token")
+			if eventID == "" || !reflect.DeepEqual(get(key(c.pk, text(late.lateDecision, "SK"))), late.lateDecision) {
+				t.Fatal("private decision did not persist after cancellation")
+			}
+			if !reflect.DeepEqual(get(primary), afterBegin) ||
+				len(get(key(c.pk, "TRANSITION_RESULT#3"))) != 0 ||
+				len(get(key("OUTBOX#PRIVACY", eventID))) != 0 {
+				t.Fatal("late private decision produced a visible effect")
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name                          string
+		blockRead                     bool
+		afterOffset, afterUncertainty time.Duration
+		want                          privacy.Code
+	}{
+		{name: "lost decision reply with unreadable proof", blockRead: true, want: privacy.Unavailable},
+		{name: "lost decision reply with uncertain proof", afterUncertainty: 2 * time.Second, want: privacy.Unavailable},
+		{name: "lost decision reply with late proof", afterOffset: 2 * time.Hour, want: privacy.Conflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clientWithLoss := &transitionClient{DynamoClient: client, loseDecisionReply: true, blockReads: tc.blockRead}
+			samples := 0
+			source := func(context.Context) (time.Time, time.Time, error) {
+				at := time.Now().UTC()
+				samples++
+				if samples == 1 {
+					return at, at, nil
+				}
+				at = at.Add(tc.afterOffset)
+				return at, at.Add(tc.afterUncertainty), nil
+			}
+			adapter, err := NewDynamoDBWithTransitionTime(clientWithLoss, table, source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			view, err := apply(adapter, c, verify, ref())
+			if err != tc.want || view != (domain.RequestView{}) {
+				t.Fatalf("unproven decision returned a result or the wrong error: %v", err)
+			}
+			token := text(get(key(c.pk, "TRANSITION_DECISION")), "token")
+			if !clientWithLoss.written || token == "" ||
+				!reflect.DeepEqual(get(primary), afterBegin) ||
+				len(get(key(c.pk, "TRANSITION_RESULT#3"))) != 0 ||
+				len(get(key("OUTBOX#PRIVACY", token))) != 0 {
+				t.Fatal("expected a durable private decision without visible effects")
+			}
+		})
+	}
+
+	operation := ref()
+	loser := &transitionClient{DynamoClient: client, loseReply: true, blockReads: true}
+	adapter, err := NewDynamoDBWithTransitionTime(loser, table, syntheticTransitionTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view, err := apply(adapter, c, verify, operation); err != privacy.Unavailable || view != (domain.RequestView{}) {
+		t.Fatalf("unconfirmed operation returned a result: %v", err)
+	}
+	restarted, err := NewDynamoDBWithTransitionTime(client, table, syntheticTransitionTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := apply(restarted, c, verify, operation)
+	if err != nil || view.State != privacy.InReview || view.Version != 3 {
+		t.Fatalf("restart failed to recover the exact result: %v", err)
+	}
+	if _, err := apply(restarted, c, verify, ref()); err != privacy.Conflict {
+		t.Fatalf("another attempt replayed the result: %v", err)
+	}
+
+	start := inputFor(c, domain.Start, 3)
+	expired := authority
+	expired.ExpiresAt = now.Add(time.Second)
+	put(payload(authorityKey, expired))
+	if view, err := apply(restarted, c, start, ref()); err != privacy.NotFound || view != (domain.RequestView{}) {
+		t.Fatalf("expired legal representation was accepted: %v", err)
+	}
+	put(payload(authorityKey, authority))
+	replyLost := &transitionClient{DynamoClient: client, loseDecisionReply: true}
+	adapter, err = NewDynamoDBWithTransitionTime(replyLost, table, syntheticTransitionTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view, err := apply(adapter, c, start, ref()); err != nil || view.Version != 4 || view.State != privacy.Executing {
+		t.Fatalf("consistent read failed to confirm the lost reply: %v", err)
+	}
+
+	final := get(primary)
+	for _, field := range []string{"receivedAt", "deadlinePolicyVersion", "deadlineEscalation", "dueAt", "alertAt"} {
+		if !reflect.DeepEqual(initial[field], final[field]) || !reflect.DeepEqual(afterBegin[field], final[field]) {
+			t.Fatalf("original case field changed: %s", field)
+		}
+	}
+	for _, action := range []domain.TransitionType{domain.DenyUnverified, domain.Deny} {
+		denied := intake()
+		requireSuccess(denied, domain.BeginVerification, 1, privacy.Verifying, "")
+		if action == domain.Deny {
+			requireSuccess(denied, domain.Verify, 2, privacy.InReview, "")
+			requireSuccess(denied, action, 3, privacy.Responded, domain.Refused)
+		} else {
+			requireSuccess(denied, action, 2, privacy.Responded, domain.Unverified)
+		}
+	}
+
+	out, err := client.Query(ctx, &dynamodb.QueryInput{
+		TableName: &table, ConsistentRead: aws.Bool(true), KeyConditionExpression: aws.String("PK = :pk"),
+		ExpressionAttributeValues: item{":pk": stringValue("OUTBOX#PRIVACY")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestEvents := map[uint64]bool{}
+	for _, row := range out.Items {
+		raw := text(row, "event")
+		var event struct {
+			Aggregate privacy.Ref       `json:"aggregateRef"`
+			Version   uint64            `json:"aggregateVersion"`
+			Type      privacy.EventType `json:"type"`
+		}
+		if json.Unmarshal([]byte(raw), &event) != nil ||
+			strings.Contains(raw, "example.test") || strings.Contains(raw, string(claimant)) ||
+			strings.Contains(raw, string(verify.EvidenceRef)) || strings.Contains(raw, string(scope.Subject)) {
+			t.Fatal("invalid or private transition event")
+		}
+		if event.Aggregate == c.id && event.Type == privacy.RequestTransitioned {
+			if requestEvents[event.Version] {
+				t.Fatal("duplicate transition event")
+			}
+			requestEvents[event.Version] = true
+		}
+	}
+	if len(out.Items) != 11 || len(requestEvents) != 3 || !requestEvents[2] || !requestEvents[3] || !requestEvents[4] {
+		t.Fatal("incorrect outbox count or versions")
+	}
+}

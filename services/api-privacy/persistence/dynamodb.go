@@ -28,8 +28,9 @@ type DynamoClient interface {
 // DynamoDB persists attempts, case metadata, private contacts and outbox rows
 // in a table with string PK and SK attributes.
 type DynamoDB struct {
-	client DynamoClient
-	table  *string
+	client         DynamoClient
+	table          *string
+	transitionTime TransitionTimeSource
 }
 
 var _ domain.DurableIntakeStore = (*DynamoDB)(nil)
@@ -39,7 +40,7 @@ func NewDynamoDB(client DynamoClient, table string) (*DynamoDB, error) {
 	if client == nil || table == "" {
 		return nil, privacy.Invalid
 	}
-	return &DynamoDB{client, aws.String(table)}, nil
+	return &DynamoDB{client: client, table: aws.String(table)}, nil
 }
 
 type item = map[string]types.AttributeValue
@@ -138,7 +139,7 @@ const pendingIntakePK = "PRIVATE_INTAKE#PENDING"
 // MaxPendingIntakePage acota el trabajo y la memoria de cada consulta.
 const MaxPendingIntakePage = 100
 
-func validPendingRef(ref privacy.Ref) bool {
+func validOpaqueRef(ref privacy.Ref) bool {
 	id, err := ulid.ParseStrict(string(ref))
 	return err == nil && id != (ulid.ULID{}) && id.String() == string(ref)
 }
@@ -148,7 +149,7 @@ func validPendingRef(ref privacy.Ref) bool {
 // último pendiente de la página anterior ya se haya conciliado. Cada recorrido
 // nuevo empieza sin cursor para incluir altas concurrentes anteriores a él.
 func (d *DynamoDB) ListPendingIntakes(ctx context.Context, after privacy.Ref, limit int32) ([]privacy.Ref, privacy.Ref, error) {
-	if limit < 1 || limit > MaxPendingIntakePage || (after != "" && !validPendingRef(after)) {
+	if limit < 1 || limit > MaxPendingIntakePage || (after != "" && !validOpaqueRef(after)) {
 		return nil, "", privacy.Invalid
 	}
 	client, ok := d.client.(interface {
@@ -173,7 +174,7 @@ func (d *DynamoDB) ListPendingIntakes(ctx context.Context, after privacy.Ref, li
 	refs := make([]privacy.Ref, 0, len(out.Items))
 	for _, row := range out.Items {
 		ref := privacy.Ref(text(row, "SK"))
-		if !validPendingRef(ref) {
+		if !validOpaqueRef(ref) {
 			return nil, "", privacy.Unavailable
 		}
 		refs = append(refs, ref)
@@ -181,7 +182,7 @@ func (d *DynamoDB) ListPendingIntakes(ctx context.Context, after privacy.Ref, li
 	var next privacy.Ref
 	if len(out.LastEvaluatedKey) != 0 {
 		next = privacy.Ref(text(out.LastEvaluatedKey, "SK"))
-		if text(out.LastEvaluatedKey, "PK") != pendingIntakePK || !validPendingRef(next) || next <= after {
+		if text(out.LastEvaluatedKey, "PK") != pendingIntakePK || !validOpaqueRef(next) || next <= after {
 			return nil, "", privacy.Unavailable
 		}
 	}

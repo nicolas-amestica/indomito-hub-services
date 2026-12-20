@@ -6,7 +6,7 @@ import (
 	"ind-hub-api-gox-sls-pri-gh/libs/privacy"
 )
 
-// Decision identifica el resultado mínimo visible del expediente.
+// Decision is the minimal visible outcome of a request.
 type Decision string
 
 const (
@@ -16,7 +16,7 @@ const (
 	Unverified Decision = "UNVERIFIED"
 )
 
-// RequestSnapshot reúne el expediente y su contexto privado resuelto por el servidor.
+// RequestSnapshot holds the request and its server-resolved private context.
 type RequestSnapshot struct {
 	privacy.RequestVersion
 	ID         privacy.Ref
@@ -28,7 +28,7 @@ type RequestSnapshot struct {
 	Decision   Decision
 }
 
-// RequestView es la proyección permitida tras autorizar el acceso al expediente.
+// RequestView is the projection returned after authorizing access to a request.
 type RequestView struct {
 	ID         privacy.Ref          `json:"id"`
 	Right      privacy.Right        `json:"right"`
@@ -39,7 +39,7 @@ type RequestView struct {
 	Decision   Decision             `json:"decision,omitempty"`
 }
 
-// View proyecta el expediente y usa la recepción como actualización inicial.
+// View projects the request, using receipt time as the initial update time.
 func (r RequestSnapshot) View() RequestView {
 	updatedAt := r.UpdatedAt
 	if updatedAt.IsZero() {
@@ -51,14 +51,14 @@ func (r RequestSnapshot) View() RequestView {
 	}
 }
 
-// Operator contiene el actor individual autenticado y permisos vigentes por acción.
+// Operator holds the authenticated individual and their current action permissions.
 type Operator struct {
 	Actor       privacy.Ref
 	Permissions []TransitionType
 }
 
-// CoverageManifest acredita un inventario verificado contra el catálogo aprobado.
-// Un inventario completo puede contener entradas pendientes de conciliación.
+// CoverageManifest certifies an inventory checked against the approved catalog.
+// A complete inventory can still include entries awaiting reconciliation.
 type CoverageManifest struct {
 	RequestID privacy.Ref
 	Right     privacy.Right
@@ -66,8 +66,8 @@ type CoverageManifest struct {
 	Complete  bool
 }
 
-// TransitionEvidence es evidencia privada prevalidada por el servidor para el
-// tipo indicado. El adaptador verifica su contenido y resuelve los vínculos.
+// TransitionEvidence is private evidence validated by the server for the
+// indicated action. The adapter verifies its contents and resolves its links.
 type TransitionEvidence struct {
 	Ref              privacy.Ref
 	Type             TransitionType
@@ -76,19 +76,19 @@ type TransitionEvidence struct {
 	ManifestVersion  uint64
 	AuthorityVersion uint64
 	IdentityVerified bool
-	DenialCovered    bool // Decisiones terminales fundamentadas en todo el catálogo.
-	NeutralResponse  bool // Intentos documentados y respuesta neutra prevalidada.
+	DenialCovered    bool // Terminal decisions covering the full catalog.
+	NeutralResponse  bool // Documented attempts and a prevalidated neutral response.
 }
 
-// TransitionFacts reúne las lecturas privadas vigentes necesarias para decidir.
+// TransitionFacts contains the current private records used to decide.
 type TransitionFacts struct {
 	Evidence  TransitionEvidence
 	Authority privacy.AuthorityRecord
 	Manifest  CoverageManifest
 }
 
-// ApplyTransition calcula la siguiente versión. El llamador debe confirmar después
-// la versión y las guardas de persistencia antes de publicar el resultado.
+// ApplyTransition computes the next version. The caller must confirm the
+// version and persistence guards before publishing the result.
 func ApplyTransition(current RequestSnapshot, input TransitionInput, operator Operator, facts TransitionFacts, now time.Time) (RequestSnapshot, error) {
 	if !validRef(operator.Actor) {
 		return RequestSnapshot{}, privacy.Unauthorized
