@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -234,5 +235,29 @@ func TestHTTPTransitionTimeRequiresExplicitConfiguration(t *testing.T) {
 	}
 	if _, _, err := source(ctx); err != privacy.Unavailable {
 		t.Fatal("accepted canceled request")
+	}
+}
+
+type failingTimeBody struct {
+	io.Reader
+	closed bool
+}
+
+func (b *failingTimeBody) Close() error {
+	b.closed = true
+	return io.ErrClosedPipe
+}
+
+func TestTransitionTimeResponseRejectsCloseFailure(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusBadGateway} {
+		body := &failingTimeBody{Reader: strings.NewReader("{}")}
+		data, err := readTransitionTimeResponse(&http.Response{
+			StatusCode: status,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       body,
+		})
+		if !body.closed || data != nil || err != privacy.Unavailable {
+			t.Fatal("response close failure must reject the sample")
+		}
 	}
 }
