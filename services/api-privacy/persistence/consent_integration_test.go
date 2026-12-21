@@ -38,9 +38,15 @@ func (c *consentTestClient) TransactWriteItems(ctx context.Context, input *dynam
 
 func TestDynamoDBLocalConsent(t *testing.T) {
 	ctx, client, table := localDynamoTable(t)
+	now := time.Now().UTC()
+	// Give successive versions the same timestamp while keeping a bounded sample.
+
+	fixedTime := func(context.Context) (time.Time, time.Time, error) {
+		return now, now.Add(time.Millisecond), nil
+	}
 	newStore := func(client DynamoClient) *DynamoDB {
 		t.Helper()
-		store, err := NewDynamoDBWithTransitionTime(client, table, syntheticTransitionTime)
+		store, err := NewDynamoDBWithTransitionTime(client, table, fixedTime)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -62,7 +68,6 @@ func TestDynamoDBLocalConsent(t *testing.T) {
 		return row
 	}
 	ref := func() privacy.Ref { return privacy.NewCorrelation().ID() }
-	now := time.Now().UTC()
 	actor, subject, trip := ref(), ref(), ref()
 	session := domain.ReadSession{Actor: actor, ID: ref(), Version: 1, Kind: domain.ReadIndividual}
 	credential := key("READ_SESSION#"+string(session.ID), "CURRENT")
@@ -363,6 +368,12 @@ func TestDynamoDBLocalConsent(t *testing.T) {
 	}
 	if replayed, err := revoke(store, revokeOperation, revoked.ID, 1); err != nil || replayed != revoked {
 		t.Fatalf("historical revocation after new grant: %v", err)
+	}
+	if !next.UpdatedAt.Equal(revoked.UpdatedAt) || !next.UpdatedAt.Equal(granted.UpdatedAt) {
+		t.Fatal("historical replay fixture did not produce exactly equal timestamps")
+	}
+	if replayed, err := grant(store, session, winner, input); err != nil || replayed != granted {
+		t.Fatalf("historical grant at the current head timestamp: %v", err)
 	}
 	grantEvidenceKey := key("CONSENT_OPERATION#"+string(winner), "EVIDENCE")
 	for _, tc := range []struct {
