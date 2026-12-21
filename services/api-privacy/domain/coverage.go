@@ -2,7 +2,6 @@ package domain
 
 import (
 	"slices"
-	"strings"
 
 	"ind-hub-api-gox-sls-pri-gh/libs/privacy"
 )
@@ -90,6 +89,14 @@ func BuildCoverageManifest(requestID privacy.Ref, right privacy.Right, version u
 	return manifest, nil
 }
 
+// Summary provides the inventory guard used by ordinary transitions.
+func (manifest RequestCoverageManifest) Summary() CoverageManifest {
+	return CoverageManifest{
+		RequestID: manifest.inventory.RequestID, Right: manifest.inventory.Right,
+		Version: manifest.version, Complete: manifest.version != 0 && len(manifest.unknown) == 0,
+	}
+}
+
 // CoverageBinding identifies the exact expected copy and its version context.
 type CoverageBinding struct {
 	RequestID                                          privacy.Ref
@@ -121,6 +128,17 @@ const (
 	CoveragePending       CoverageStatus = "PENDING"
 	CoverageFailed        CoverageStatus = "FAILED"
 )
+
+const (
+	CoverageNoRelevantCopy = "NO_RELEVANT_COPY"
+	CoverageOutsideScope   = "OUTSIDE_AUTHORIZED_SCOPE"
+)
+
+// ValidCoverageJustification accepts only the closed set of stored reason codes
+// and the empty value used when no justification is supplied.
+func ValidCoverageJustification(value string) bool {
+	return value == "" || value == CoverageNoRelevantCopy || value == CoverageOutsideScope
+}
 
 // CoverageEvidence is private evidence resolved and authenticated by the caller
 // from the copy owner. Justification is required for refusals and exclusions.
@@ -210,7 +228,7 @@ func accreditedCoverage(expected CoverageBinding, result CoverageResult) bool {
 	case CoverageApplied:
 		return true
 	case CoverageRefused, CoverageNotApplicable:
-		return strings.TrimSpace(evidence.Justification) != ""
+		return evidence.Justification != "" && ValidCoverageJustification(evidence.Justification)
 	default:
 		return false
 	}

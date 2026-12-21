@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/http"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/oklog/ulid/v2"
 	"ind-hub-api-gox-sls-pri-gh/libs/privacy"
 	"ind-hub-api-gox-sls-pri-gh/services/api-privacy/domain"
@@ -131,7 +133,7 @@ func TestDynamoDBLocalTransitions(t *testing.T) {
 		id privacy.Ref
 		pk string
 	}
-	intake := func() testCase {
+	intake := func(versioned bool) testCase {
 		t.Helper()
 		issued, err := ulid.New(ulid.Timestamp(now), rand.Reader)
 		if err != nil {
@@ -152,7 +154,17 @@ func TestDynamoDBLocalTransitions(t *testing.T) {
 		row["assignedTo"], row["claimant"] = stringValue(string(actor)), stringValue(string(claimant))
 		row["subject"], row["trip"] = stringValue(string(scope.Subject)), stringValue(string(scope.Trip))
 		put(row)
-		put(payload(key(pk, "COVERAGE_MANIFEST"), domain.CoverageManifest{RequestID: id, Right: privacy.Access, Version: 1, Complete: true}))
+		if versioned {
+			inventory := domain.ApprovedInventory{RequestID: id, Right: privacy.Access, Version: 1}
+			for _, category := range domain.CoverageCatalog() {
+				inventory.Copies = append(inventory.Copies, domain.InventoryCopy{Key: ref(), Category: category, Version: 1})
+			}
+			if revision, err := store.PublishCoverageManifest(ctx, 0, 1, inventory); err != nil || revision != 1 {
+				t.Fatalf("publish versioned inventory: %d %v", revision, err)
+			}
+		} else {
+			put(payload(key(pk, "COVERAGE_MANIFEST"), domain.CoverageManifest{RequestID: id, Right: privacy.Access, Version: 1, Complete: true}))
+		}
 		return testCase{id, pk}
 	}
 	inputFor := func(c testCase, action domain.TransitionType, version uint64) domain.TransitionInput {
@@ -189,7 +201,7 @@ func TestDynamoDBLocalTransitions(t *testing.T) {
 		}
 	}
 
-	c := intake()
+	c := intake(false)
 	primary := key(c.pk, "CASE")
 	initial := get(primary)
 	begin := inputFor(c, domain.BeginVerification, 1)
@@ -482,7 +494,7 @@ func TestDynamoDBLocalTransitions(t *testing.T) {
 		}
 	}
 	for _, action := range []domain.TransitionType{domain.DenyUnverified, domain.Deny} {
-		denied := intake()
+		denied := intake(true)
 		requireSuccess(denied, domain.BeginVerification, 1, privacy.Verifying, "")
 		if action == domain.Deny {
 			requireSuccess(denied, domain.Verify, 2, privacy.InReview, "")
@@ -522,4 +534,85 @@ func TestDynamoDBLocalTransitions(t *testing.T) {
 	if len(out.Items) != 11 || len(requestEvents) != 3 || !requestEvents[2] || !requestEvents[3] || !requestEvents[4] {
 		t.Fatal("incorrect outbox count or versions")
 	}
+
+	outbox := func(t *testing.T) []item {
+		t.Helper()
+		rows, err := client.Query(ctx, &dynamodb.QueryInput{TableName: &table, ConsistentRead: aws.Bool(true),
+			KeyConditionExpression: aws.String("PK = :pk"), ExpressionAttributeValues: item{":pk": stringValue("OUTBOX#PRIVACY")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rows.Items
+	}
+	checkCoverageConflict := func(t *testing.T, c testCase, command domain.TransitionInput, mutate func()) {
+		t.Helper()
+		primary := key(c.pk, "CASE")
+		result := key(c.pk, "TRANSITION_RESULT#"+strconv.FormatUint(command.ExpectedVersion+1, 10))
+		before, events := get(primary), outbox(t)
+		if len(get(result)) != 0 {
+			t.Fatal("unexpected result before projection")
+		}
+		reachedProjection := false
+		hooked := &transitionClient{DynamoClient: client, beforeProjection: func() {
+			reachedProjection = true
+			mutate()
+		}}
+		adapter, err := NewDynamoDBWithTransitionTime(hooked, table, syntheticTransitionTime)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if view, err := apply(adapter, c, command, ref()); !reachedProjection || err != privacy.Conflict || view != (domain.RequestView{}) {
+			t.Fatalf("expected conflict during %s projection, reached=%t: %v", command.Type, reachedProjection, err)
+		}
+		if !reflect.DeepEqual(before, get(primary)) || len(get(result)) != 0 || !reflect.DeepEqual(events, outbox(t)) {
+			t.Fatalf("fenced %s mutated case, result or outbox", command.Type)
+		}
+	}
+	t.Run("new coverage revision fences VERIFY", func(t *testing.T) {
+		c := intake(true)
+		requireSuccess(c, domain.BeginVerification, 1, privacy.Verifying, "")
+		command := inputFor(c, domain.Verify, 2)
+		inventory := domain.ApprovedInventory{RequestID: c.id, Right: privacy.Access, Version: 2}
+		for _, category := range domain.CoverageCatalog() {
+			inventory.Copies = append(inventory.Copies, domain.InventoryCopy{Key: ref(), Category: category, Version: 1})
+		}
+		checkCoverageConflict(t, c, command, func() {
+			if revision, err := store.PublishCoverageManifest(ctx, 1, 2, inventory); err != nil || revision != 2 {
+				t.Fatalf("advance coverage revision: %d %v", revision, err)
+			}
+		})
+	})
+	for _, action := range []domain.TransitionType{domain.Verify, domain.Start, domain.Deny, domain.DenyUnverified} {
+		for _, mutation := range []string{"delete", "alter"} {
+			t.Run(string(action)+"/"+mutation+" coverage fragment", func(t *testing.T) {
+				c := intake(true)
+				requireSuccess(c, domain.BeginVerification, 1, privacy.Verifying, "")
+				version := uint64(2)
+				if action == domain.Start || action == domain.Deny {
+					requireSuccess(c, domain.Verify, version, privacy.InReview, "")
+					version++
+				}
+				command := inputFor(c, action, version)
+				head := get(key(c.pk, "COVERAGE_MANIFEST"))
+				fragmentKey := coverageFragmentKey(c.pk, text(head, "digest"), 0)
+				fragment := get(fragmentKey)
+				data := append([]byte(nil), coverageFragment(fragment)...)
+				if len(data) == 0 {
+					t.Fatal("expected published coverage fragment")
+				}
+				checkCoverageConflict(t, c, command, func() {
+					if mutation == "delete" {
+						if _, err := client.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: &table, Key: fragmentKey}); err != nil {
+							t.Fatal(err)
+						}
+						return
+					}
+					data[0] ^= 1
+					fragment["fragment"] = &types.AttributeValueMemberB{Value: data}
+					put(fragment)
+				})
+			})
+		}
+	}
+
 }
