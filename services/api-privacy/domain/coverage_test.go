@@ -34,9 +34,9 @@ func coverageFixture(t *testing.T) (ApprovedInventory, RequestCoverageManifest, 
 		status, justification := CoverageApplied, ""
 		switch i {
 		case 0:
-			status, justification = CoverageRefused, "synthetic documented refusal"
+			status, justification = CoverageRefused, CoverageOutsideScope
 		case 1:
-			status, justification = CoverageNotApplicable, "synthetic documented exclusion"
+			status, justification = CoverageNotApplicable, CoverageNoRelevantCopy
 		}
 		ref := coverageRef(i + 200)
 		results = append(results, CoverageResult{binding, status, ref, CoverageEvidence{ref, binding, status, justification}})

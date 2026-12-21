@@ -137,7 +137,9 @@ func (d *DynamoDB) ApplyTransition(ctx context.Context, requestID, actor, operat
 	}
 	switch input.Type {
 	case domain.BeginVerification, domain.Verify, domain.Start, domain.DenyUnverified, domain.Deny:
-	case domain.Close, domain.Resolve, domain.UpdateResponse:
+	case domain.Close:
+		return domain.RequestView{}, d.checkClose(ctx, requestID, actor, input)
+	case domain.Resolve, domain.UpdateResponse:
 		return domain.RequestView{}, privacy.Conflict
 	default:
 		return domain.RequestView{}, privacy.Invalid
@@ -287,13 +289,21 @@ func (d *DynamoDB) ApplyTransition(ctx context.Context, requestID, actor, operat
 	return d.transitionReplay(ctx, resultKey, caseKey, permissionKey, actor, operationID, input, permission, fallback)
 }
 
-func (d *DynamoDB) transitionAccess(ctx context.Context, caseKey, permissionKey item, actor privacy.Ref) (item, item, error) {
+func (d *DynamoDB) transitionPermission(ctx context.Context, permissionKey item) (item, error) {
 	permission, err := d.get(ctx, permissionKey)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if unsigned(permission, "version") == 0 {
-		return nil, nil, privacy.Forbidden
+		return nil, privacy.Forbidden
+	}
+	return permission, nil
+}
+
+func (d *DynamoDB) transitionAccess(ctx context.Context, caseKey, permissionKey item, actor privacy.Ref) (item, item, error) {
+	permission, err := d.transitionPermission(ctx, permissionKey)
+	if err != nil {
+		return nil, nil, err
 	}
 	row, err := d.get(ctx, caseKey)
 	if err != nil {
@@ -369,9 +379,15 @@ func (d *DynamoDB) transitionFacts(ctx context.Context, pk string, current domai
 	}
 	facts.Evidence = evidence.TransitionEvidence
 	if input.Type != domain.BeginVerification {
-		if err := load(key(pk, "COVERAGE_MANIFEST"), &facts.Manifest); err != nil {
+		coverage, err := d.loadCoverage(ctx, pk, current)
+		if err != nil {
 			return facts, time.Time{}, nil, err
 		}
+		if len(coverage.head) == 0 {
+			return facts, time.Time{}, nil, privacy.Conflict
+		}
+		facts.Manifest = coverage.summary
+		guards = append(guards, d.coverageConditions(coverage)...)
 	}
 	if input.Type == domain.Verify || input.Type == domain.Start {
 		if !validOpaqueRef(current.Claimant) || !validOpaqueRef(current.Scope.Subject) || !validOpaqueRef(current.Scope.Trip) {
