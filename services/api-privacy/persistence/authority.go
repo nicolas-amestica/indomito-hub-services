@@ -16,13 +16,13 @@ func decodeAuthority(payload string) (privacy.AuthorityRecord, bool) {
 	var scope json.RawMessage
 	var rights []*privacy.Right
 	var purposes []*privacy.Purpose
-	if !decodeAuthorityObject(payload, map[string]any{
+	if !decodeExactObject(payload, map[string]any{
 		"Actor": &record.Actor, "Scope": &scope, "Kind": &record.Kind,
 		"Version": &record.Version, "Evidence": &record.Evidence,
 		"ValidFrom": &record.ValidFrom, "ExpiresAt": &record.ExpiresAt,
 		"Revoked": &record.Revoked, "Ambiguous": &record.Ambiguous,
 		"Rights": &rights, "Purposes": &purposes,
-	}) || !decodeAuthorityObject(string(scope), map[string]any{
+	}) || !decodeExactObject(string(scope), map[string]any{
 		"Subject": &record.Scope.Subject, "Trip": &record.Scope.Trip,
 	}) {
 		return privacy.AuthorityRecord{}, false
@@ -43,7 +43,7 @@ func decodeAuthority(payload string) (privacy.AuthorityRecord, bool) {
 }
 
 // The field map is consumed so each canonical key must occur exactly once.
-func decodeAuthorityObject(payload string, fields map[string]any) bool {
+func decodeExactObject(payload string, fields map[string]any) bool {
 	decoder := json.NewDecoder(strings.NewReader(payload))
 	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
 		return false

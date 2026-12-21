@@ -228,26 +228,30 @@ func TestDynamoDBLocalTransitions(t *testing.T) {
 	manifestKey := key(c.pk, "COVERAGE_MANIFEST")
 	permissionKey := transitionPermissionKey(actor, domain.Verify)
 
-	t.Run("malformed authority blocks verification", func(t *testing.T) {
-		original := get(authorityKey)
-		t.Cleanup(func() { put(original) })
-		before := get(primary)
-		decisionKey := key(c.pk, "TRANSITION_DECISION")
-		beforeDecision := get(decisionKey)
-		for name, data := range malformedAuthorityPayloads(text(original, "payload")) {
-			invalid := maps.Clone(original)
-			invalid["payload"] = stringValue(data)
-			put(invalid)
-			view, err := apply(store, c, verify, ref())
-			if err != privacy.NotFound || view != (domain.RequestView{}) {
-				t.Fatalf("%s: expected absent authority, got %v", name, err)
+	checkMalformedAuthority := func(action domain.TransitionInput, nextVersion string) {
+		t.Helper()
+		t.Run("malformed authority blocks "+string(action.Type), func(t *testing.T) {
+			original := get(authorityKey)
+			t.Cleanup(func() { put(original) })
+			before := get(primary)
+			decisionKey := key(c.pk, "TRANSITION_DECISION")
+			beforeDecision := get(decisionKey)
+			for name, data := range malformedAuthorityPayloads(text(original, "payload")) {
+				invalid := maps.Clone(original)
+				invalid["payload"] = stringValue(data)
+				put(invalid)
+				view, err := apply(store, c, action, ref())
+				if err != privacy.NotFound || view != (domain.RequestView{}) {
+					t.Fatalf("%s: expected absent authority, got %v", name, err)
+				}
 			}
-		}
-		if !reflect.DeepEqual(before, get(primary)) || !reflect.DeepEqual(beforeDecision, get(decisionKey)) ||
-			len(get(key(c.pk, "TRANSITION_RESULT#3"))) != 0 {
-			t.Fatal("malformed authority mutated the case, decision slot, or result")
-		}
-	})
+			if !reflect.DeepEqual(before, get(primary)) || !reflect.DeepEqual(beforeDecision, get(decisionKey)) ||
+				len(get(key(c.pk, "TRANSITION_RESULT#"+nextVersion))) != 0 {
+				t.Fatal("malformed authority mutated the case, decision slot, or result")
+			}
+		})
+	}
+	checkMalformedAuthority(verify, "3")
 
 	for _, tc := range []struct {
 		name    string
@@ -453,6 +457,7 @@ func TestDynamoDBLocalTransitions(t *testing.T) {
 	}
 
 	start := inputFor(c, domain.Start, 3)
+	checkMalformedAuthority(start, "4")
 	expired := authority
 	expired.ExpiresAt = now.Add(time.Second)
 	put(payload(authorityKey, expired))
