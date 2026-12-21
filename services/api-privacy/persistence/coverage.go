@@ -298,42 +298,58 @@ func (d *DynamoDB) writeCoverage(ctx context.Context, caseRow item, prior stored
 	return 0, privacy.Unavailable
 }
 
-func (d *DynamoDB) closeCoverageConditions(ctx context.Context, pk string, current domain.RequestSnapshot) ([]types.TransactWriteItem, error) {
+func (d *DynamoDB) closeCoverageConditions(ctx context.Context, pk string, current domain.RequestSnapshot) ([]types.TransactWriteItem, coverageRevision, error) {
 	coverage, err := d.loadCoverage(ctx, pk, current)
 	if err != nil {
-		return nil, err
+		return nil, coverageRevision{}, err
 	}
 	if coverage.revision.ResponseVersion != current.Version ||
 		!domain.ReconcileCoverage(coverage.manifest, current.Version, coverage.revision.Results).Reconciled {
-		return nil, privacy.Conflict
+		return nil, coverageRevision{}, privacy.Conflict
 	}
-	return d.coverageConditions(coverage), nil
+	return d.coverageConditions(coverage), coverage.revision, nil
 }
 
 func (d *DynamoDB) checkClose(ctx context.Context, requestID, actor privacy.Ref, input domain.TransitionInput) error {
-	permissionKey := transitionPermissionKey(actor, domain.Close)
-	if !validOpaqueRef(requestID) {
-		if _, err := d.transitionPermission(ctx, permissionKey); err != nil {
-			return err
-		}
-		return privacy.NotFound
-	}
-	pk := "REQUEST#" + string(requestID)
-	caseRow, _, err := d.transitionAccess(ctx, key(pk, "CASE"), permissionKey, actor)
+	_, err := d.prepareClose(ctx, requestID, actor, input)
 	if err != nil {
 		return err
 	}
+	// Terminal writes require the output controls and commit-time authorization.
+	return privacy.Conflict
+}
+
+func (d *DynamoDB) prepareClose(ctx context.Context, requestID, actor privacy.Ref, input domain.TransitionInput) (eligibleDelivery, error) {
+	permissionKey := transitionPermissionKey(actor, domain.Close)
+	if !validOpaqueRef(requestID) {
+		if _, err := d.transitionPermission(ctx, permissionKey); err != nil {
+			return eligibleDelivery{}, err
+		}
+		return eligibleDelivery{}, privacy.NotFound
+	}
+	pk := "REQUEST#" + string(requestID)
+	caseKey := key(pk, "CASE")
+	caseRow, permission, err := d.transitionAccess(ctx, caseKey, permissionKey, actor)
+	if err != nil {
+		return eligibleDelivery{}, err
+	}
 	if input.ExpectedVersion == 0 || input.EvidenceRef != "" {
-		return privacy.Invalid
+		return eligibleDelivery{}, privacy.Invalid
 	}
 	current := decodeCase(requestID, caseRow)
 	if current.State != privacy.Responded || current.Version != input.ExpectedVersion {
-		return privacy.Conflict
+		return eligibleDelivery{}, privacy.Conflict
 	}
-	if _, err := d.closeCoverageConditions(ctx, pk, current); err != nil {
-		return err
+	coverageGuards, coverage, err := d.closeCoverageConditions(ctx, pk, current)
+	if err != nil {
+		return eligibleDelivery{}, err
 	}
-	// The terminal transaction must include these conditions with the case,
-	// assignment, permission, delivery receipt and output control guards.
-	return privacy.Conflict
+	delivery, err := d.closeDeliveryConditions(ctx, pk, current, caseRow, coverage)
+	if err != nil {
+		return eligibleDelivery{}, err
+	}
+	delivery.guards = append(delivery.guards, coverageGuards...)
+	delivery.caseCondition = d.transitionCaseGuard(caseKey, caseRow)
+	delivery.guards = append(delivery.guards, d.transitionGuard(permissionKey, "version", permission["version"]))
+	return delivery, nil
 }

@@ -4,10 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"net"
-	"net/http"
-	"net/netip"
-	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -20,6 +16,7 @@ import (
 	"github.com/oklog/ulid/v2"
 	"ind-hub-api-gox-sls-pri-gh/libs/privacy"
 	"ind-hub-api-gox-sls-pri-gh/services/api-privacy/domain"
+	"ind-hub-api-gox-sls-pri-gh/services/api-privacy/internal/dynamolocal"
 )
 
 type loseReserveResponse struct {
@@ -46,65 +43,18 @@ func (c *loseReserveResponse) GetItem(ctx context.Context, input *dynamodb.GetIt
 	return c.DynamoClient.GetItem(ctx, input, options...)
 }
 
-func localEndpoint(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "http" || u.User != nil || u.Port() == "" ||
-		u.Path != "" && u.Path != "/" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		return false
-	}
-	addr, err := netip.ParseAddr(u.Hostname())
-	return err == nil && addr.IsLoopback() && addr.Zone() == ""
-}
-
-func TestDynamoDBLocalEndpointGuard(t *testing.T) {
-	for _, address := range []string{"http://127.0.0.1:8000", "http://[::1]:8000"} {
-		if !localEndpoint(address) {
-			t.Fatal("loopback rejected")
-		}
-	}
-	for _, address := range []string{"https://127.0.0.1:8000", "http://localhost:8000", "http://127.0.0.1@external.test:8000",
-		"http://192.0.2.1:8000", "http://127.0.0.1:8000/proxy", "http://localhost:8000?endpoint=external.test"} {
-		if localEndpoint(address) {
-			t.Fatal("nonlocal or ambiguous endpoint accepted")
-		}
-	}
-}
-
 func localDynamoTable(t *testing.T) (context.Context, *dynamodb.Client, string) {
 	t.Helper()
 	endpoint := os.Getenv("DYNAMODB_LOCAL_ENDPOINT")
 	if endpoint == "" {
 		t.Skip("DYNAMODB_LOCAL_ENDPOINT is unset")
 	}
-	if !localEndpoint(endpoint) {
+	client, err := dynamolocal.NewClient(endpoint)
+	if err != nil {
 		t.Fatal("DYNAMODB_LOCAL_ENDPOINT must be an HTTP loopback IP and port")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
-
-	// No proxy, credential discovery or redirects. Independently constrain
-	// the dialer to the configured endpoint.
-	target, err := url.Parse(endpoint)
-	if err != nil {
-		t.Fatal("invalid local endpoint")
-	}
-	dialer := &net.Dialer{Timeout: 2 * time.Second}
-	transport := &http.Transport{DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-		if address != target.Host {
-			return nil, privacy.Unavailable
-		}
-		return dialer.DialContext(ctx, network, address)
-	}}
-	t.Cleanup(transport.CloseIdleConnections)
-	client := dynamodb.New(dynamodb.Options{
-		Region: "us-east-1", BaseEndpoint: aws.String(endpoint),
-		Credentials: aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
-			return aws.Credentials{AccessKeyID: "local", SecretAccessKey: "local", Source: "DynamoDB Local fixture"}, nil
-		}),
-		HTTPClient: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		}},
-	})
 	table := "privacy_test_" + ulid.Make().String()
 	_, err = client.CreateTable(ctx, &dynamodb.CreateTableInput{
 		TableName: &table, BillingMode: types.BillingModePayPerRequest,
