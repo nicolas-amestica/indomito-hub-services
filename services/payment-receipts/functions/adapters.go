@@ -132,7 +132,7 @@ func (s store) failed(ctx context.Context, id, owner, code string) error {
 }
 
 func (s store) finishJob(ctx context.Context, date, id, status, receiptID string) error {
-	if status != statusSent && status != statusDocumentReady && status != statusDeliveryFailed {
+	if status != statusSent && status != statusDocumentReady && status != statusDeliveryFailed && status != statusVoided {
 		return errors.New("INVALID_JOB_RESULT")
 	}
 	_, err := s.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{TableName: aws.String(s.table), Key: map[string]types.AttributeValue{"pk": &types.AttributeValueMemberS{Value: "JOB#" + date}, "sk": &types.AttributeValueMemberS{Value: "PENDING#" + id}}, ConditionExpression: aws.String("attribute_exists(pk) AND receiptId = :id AND (#status = :pending OR #status = :done)"), UpdateExpression: aws.String("SET #status = :done"), ExpressionAttributeNames: map[string]string{"#status": "status"}, ExpressionAttributeValues: map[string]types.AttributeValue{":id": &types.AttributeValueMemberS{Value: receiptID}, ":pending": &types.AttributeValueMemberS{Value: "PENDING"}, ":done": &types.AttributeValueMemberS{Value: status}}})
@@ -256,12 +256,29 @@ func buildMailMessage(from, to string, model receiptModel, deliveryID string, do
 		lead = "Recibimos el dinero, pero el pago está pendiente de revisión. No realices otro pago mientras verificamos su aplicación."
 		notice = "El comprobante acredita la recepción del dinero, no su aplicación definitiva a una cuota ni reemplaza un documento tributario del SII."
 	}
+	title, eyebrow := "Recibimos tu pago", "Comprobante de pago"
+	body := "Adjuntamos el comprobante interno generado por Giras Indómito para que conserves el respaldo de esta operación."
+	if model.Cash {
+		concept = "Pago en efectivo"
+		if model.InstallmentNumber > 0 {
+			concept = fmt.Sprintf("Pago en efectivo, cuota %d de gira %s", model.InstallmentNumber, model.TripID)
+		}
+		lead = "Registramos tu pago en efectivo correctamente."
+		title, eyebrow = "Comprobante de pago en efectivo", "Comprobante de pago en efectivo"
+		body = "Adjuntamos el comprobante interno de tu pago en efectivo, generado por Giras Indómito, para que conserves el respaldo de esta operación."
+	}
 	message := gomail.NewMsg(gomail.WithNoDefaultUserAgent())
 	message.FromMailAddress(fromAddress)
 	message.ToMailAddress(toAddress)
 	subject := "Giras Indomito: comprobante de registro de pago"
 	if model.InstallmentNumber > 0 {
 		subject = fmt.Sprintf("Giras Indomito: comprobante pago %d de gira %s", model.InstallmentNumber, model.TripID)
+	}
+	if model.Cash {
+		subject = "Giras Indomito: comprobante de pago en efectivo"
+		if model.InstallmentNumber > 0 {
+			subject = fmt.Sprintf("Giras Indomito: comprobante de pago en efectivo, cuota %d de gira %s", model.InstallmentNumber, model.TripID)
+		}
 	}
 	stage := ""
 	if os.Getenv("APP_STAGE") == "dev" {
@@ -271,7 +288,7 @@ func buildMailMessage(from, to string, model receiptModel, deliveryID string, do
 	message.Subject(subject)
 	message.SetMessageIDWithValue("receipt-" + receiptID + "-" + deliveryID + "@girasindomito.cl")
 	plain := fmt.Sprintf("%s\n\nComprobante: %s\nConcepto: %s\nMonto: %s\n\n%s", lead, receiptID, concept, formatCLP(model.Amount), notice)
-	html, err := renderBrandedEmail(brandedEmail{Preheader: lead, Eyebrow: "Comprobante de pago", Title: "Recibimos tu pago", Lead: lead, Body: "Adjuntamos el comprobante interno generado por Giras Indómito para que conserves el respaldo de esta operación.", Notice: notice, Details: []emailDetail{{Label: "Comprobante", Value: receiptID}, {Label: "Concepto", Value: concept}, {Label: "Monto", Value: formatCLP(model.Amount)}}, Stage: stage})
+	html, err := renderBrandedEmail(brandedEmail{Preheader: lead, Eyebrow: eyebrow, Title: title, Lead: lead, Body: body, Notice: notice, Details: []emailDetail{{Label: "Comprobante", Value: receiptID}, {Label: "Concepto", Value: concept}, {Label: "Monto", Value: formatCLP(model.Amount)}}, Stage: stage})
 	if err != nil {
 		return nil, fmt.Errorf("generar correo: %w", err)
 	}

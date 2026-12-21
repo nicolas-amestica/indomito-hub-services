@@ -187,7 +187,7 @@ func (a PublicApp) Resolve(ctx context.Context, code, rut string) (collection.Ac
 	if err != nil {
 		return collection.Account{}, err
 	}
-	if account.TripID != codeRow.TripID {
+	if account.TripID != codeRow.TripID || account.EffectivePaymentMode() == collection.PaymentModeManual {
 		return collection.Account{}, ErrNotFound
 	}
 	return account, nil
@@ -382,6 +382,9 @@ func (a PublicApp) resolveLookup(ctx context.Context, req events.APIGatewayV2HTT
 		account, err = a.Resolve(ctx, body.TripCode, body.RUT)
 	} else {
 		return lookupFailure(req, apperr.CodeUpstreamServiceError)
+	}
+	if err == nil && account.EffectivePaymentMode() == collection.PaymentModeManual {
+		err = ErrNotFound
 	}
 	if err != nil {
 		if !errors.Is(err, ErrNotFound) {

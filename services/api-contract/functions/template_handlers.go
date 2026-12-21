@@ -262,8 +262,8 @@ func HandleMigrateTemplates(ctx context.Context, req events.APIGatewayV2HTTPRequ
 	if err != nil {
 		return errorResponse(http.StatusUnauthorized, "No se pudo identificar al usuario."), nil
 	}
-	created := make([]domain.PaymentMode, 0, 2)
-	for _, mode := range []domain.PaymentMode{domain.PaymentModeIndividual, domain.PaymentModeGroup} {
+	created := make([]domain.PaymentMode, 0, 3)
+	for _, mode := range []domain.PaymentMode{domain.PaymentModeIndividual, domain.PaymentModeGroup, domain.PaymentModeManual} {
 		head, _, readErr := getTemplateHead(ctx, app, defaultServiceContractTemplateID, mode)
 		if readErr == nil && head.RevisionID != "" {
 			continue

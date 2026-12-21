@@ -143,7 +143,7 @@ func (s ContractSource) LoadApproved(ctx context.Context, id string) (SetupView,
 	if mode == "" {
 		mode = collection.PaymentModeIndividual
 	}
-	if mode != collection.PaymentModeIndividual && mode != collection.PaymentModeGroup {
+	if mode != collection.PaymentModeIndividual && mode != collection.PaymentModeGroup && mode != collection.PaymentModeManual {
 		return SetupView{}, collection.ErrInvalid
 	}
 	payers := int64(p.TotalPassengers)

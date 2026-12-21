@@ -35,6 +35,18 @@ type ReceiptSummary struct {
 	Amount        int64  `json:"amount"`
 	EffectiveDate string `json:"effectiveDate"`
 	Review        bool   `json:"review"`
+	Voided        bool   `json:"voided"`
+	VoidedAt      string `json:"voidedAt,omitempty"`
+	PaymentMethod string `json:"paymentMethod,omitempty"`
+	// Recipients solo se informa en pagos en efectivo e incluye el estado de entrega de cada destinatario.
+	Recipients []ReceiptRecipient `json:"recipients,omitempty"`
+}
+
+// ReceiptRecipient describe el estado de entrega del comprobante a un destinatario.
+type ReceiptRecipient struct {
+	DeliveryID string `json:"deliveryId,omitempty"`
+	Email      string `json:"email"`
+	Status     string `json:"status"`
 }
 
 // ReceiptPage pagina por claves directas de una cuenta, sin GSI ni consulta global.
@@ -92,7 +104,15 @@ func (a ReceiptsApp) HandleList(ctx context.Context, req events.APIGatewayV2HTTP
 		if attributevalue.UnmarshalMap(item, &row) != nil || row.AccountID != id || row.Event == nil || !validPortalID(row.ReceiptID) {
 			return portalFailure(503)
 		}
-		page.Items = append(page.Items, ReceiptSummary{ID: row.ReceiptID, Amount: row.Event.Amount, EffectiveDate: row.Event.EffectiveDate, Review: row.Event.Type == "PAYMENT_REQUIRES_REVIEW"})
+		summary := ReceiptSummary{ID: row.ReceiptID, Amount: row.Event.Amount, EffectiveDate: row.Event.EffectiveDate, Review: row.Event.Type == "PAYMENT_REQUIRES_REVIEW", Voided: row.Voided, VoidedAt: row.VoidedAt, PaymentMethod: row.PaymentMethod}
+		if row.PaymentMethod == paymentMethodCash {
+			recipients, recipientsErr := a.Accounts.receiptRecipients(ctx, db, row.ReceiptID)
+			if recipientsErr != nil {
+				return portalFailure(503)
+			}
+			summary.Recipients = recipients
+		}
+		page.Items = append(page.Items, summary)
 	}
 	if sk, ok := result.LastEvaluatedKey["sk"].(*types.AttributeValueMemberS); ok {
 		page.NextCursor = strings.TrimPrefix(sk.Value, "RECEIPT#")
@@ -145,4 +165,25 @@ func (a ReceiptsApp) HandleDownload(ctx context.Context, req events.APIGatewayV2
 		return portalFailure(503)
 	}
 	return portalResponse(200, map[string]any{"url": url, "expiresIn": 120})
+}
+
+// receiptRecipients lee el destinatario original y las entregas adicionales de un comprobante en efectivo.
+func (s Service) receiptRecipients(ctx context.Context, db queryDatabase, receiptID string) ([]ReceiptRecipient, error) {
+	meta, err := s.read(ctx, "RECEIPT#"+receiptID, "META")
+	if err != nil {
+		return nil, err
+	}
+	recipients := []ReceiptRecipient{{Email: meta.ReceiptEmail, Status: meta.Status}}
+	out, err := db.Query(ctx, &dynamodb.QueryInput{TableName: &s.Table, KeyConditionExpression: aws.String("pk = :pk AND begins_with(sk, :prefix)"), ExpressionAttributeValues: map[string]types.AttributeValue{":pk": &types.AttributeValueMemberS{Value: "RECEIPT#" + receiptID}, ":prefix": &types.AttributeValueMemberS{Value: "DELIVERY#"}}, ConsistentRead: aws.Bool(true), Limit: aws.Int32(50)})
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range out.Items {
+		var delivery record
+		if attributevalue.UnmarshalMap(item, &delivery) != nil {
+			return nil, ErrNotFound
+		}
+		recipients = append(recipients, ReceiptRecipient{DeliveryID: delivery.DeliveryID, Email: delivery.ReceiptEmail, Status: delivery.Status})
+	}
+	return recipients, nil
 }

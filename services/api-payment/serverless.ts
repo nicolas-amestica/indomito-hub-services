@@ -89,8 +89,8 @@ const endpoints: GoHttpEndpoint[] = [
   {name:'fn-listar-comprobantes-gira-v1',method:'GET',path:'/pagos/giras/{tripId}/comprobantes',public:false,policies:[receiptRead,groupReceiptQuery]},
   {name:'fn-descargar-comprobante-gira-v1',method:'GET',path:'/pagos/giras/{tripId}/comprobantes/{id}/descarga',public:false,policies:[receiptRead,receiptDownload]},
   {name:'fn-reenviar-comprobante-portal-v1',method:'POST',path:'/pagos/portal/intentos/{id}/comprobante/reenvios',public:false,policies:[{Effect:'Allow',Action:['dynamodb:GetItem','dynamodb:PutItem'],Resource:tableArn,Condition:{'ForAllValues:StringLike':{'dynamodb:LeadingKeys':['CODE#*','TRIP#*','ACCOUNT#*','ATTEMPT#*','RECEIPT#*','JOB#*']}}}]},
-  {name:'fn-reenviar-comprobante-cuenta-v1',method:'POST',path:'/pagos/cuentas/{accountId}/comprobantes/{id}/reenvios',public:false,policies:[receiptRead,{Effect:'Allow',Action:['dynamodb:PutItem'],Resource:tableArn,Condition:{'ForAllValues:StringLike':{'dynamodb:LeadingKeys':['RECEIPT#*','JOB#*']}}}]},
-  {name:'fn-listar-comprobantes-cuenta-v1',method:'GET',path:'/pagos/cuentas/{accountId}/comprobantes',public:false,policies:[receiptRead,receiptQuery]},
+  {name:'fn-reenviar-comprobante-cuenta-v1',method:'POST',path:'/pagos/cuentas/{accountId}/comprobantes/{id}/reenvios',public:false,policies:[receiptRead,{Effect:'Allow',Action:['dynamodb:PutItem','dynamodb:ConditionCheckItem'],Resource:tableArn,Condition:{'ForAllValues:StringLike':{'dynamodb:LeadingKeys':['RECEIPT#*','JOB#*']}}}]},
+  {name:'fn-listar-comprobantes-cuenta-v1',method:'GET',path:'/pagos/cuentas/{accountId}/comprobantes',public:false,policies:[receiptRead,receiptQuery,{Effect:'Allow',Action:['dynamodb:Query'],Resource:tableArn,Condition:{'ForAllValues:StringLike':{'dynamodb:LeadingKeys':['RECEIPT#*']}}}]},
   {name:'fn-descargar-comprobante-cuenta-v1',method:'GET',path:'/pagos/cuentas/{accountId}/comprobantes/{id}/descarga',public:false,policies:[receiptRead,receiptDownload]},
   {name:'fn-listar-fallos-comprobantes-v1',method:'GET',path:'/pagos/comprobantes/fallos',public:false,timeout:10,policies:[{Effect:'Allow',Action:['dynamodb:GetItem','dynamodb:Query'],Resource:tableArn,Condition:{'ForAllValues:StringLike':{'dynamodb:LeadingKeys':['JOB#*','RECEIPT#*']}}}]},
   {name:'fn-reintentar-comprobante-v1',method:'POST',path:'/pagos/comprobantes/fallos/{receiptId}/reintentos',public:false,timeout:10,policies:[{Effect:'Allow',Action:['dynamodb:GetItem','dynamodb:PutItem'],Resource:tableArn,Condition:{'ForAllValues:StringLike':{'dynamodb:LeadingKeys':['JOB#*','RECEIPT#*','COMMAND#*']}}}]},
@@ -113,8 +113,11 @@ const endpoints: GoHttpEndpoint[] = [
   ...['rotate','revoke'].map((action):GoHttpEndpoint=>({name:`fn-cambiar-acceso-gira-v1-${action}`,method:'POST',path:`/pagos/giras/{tripId}/acceso/${action}`,public:false,timeout:10,policies:[{Effect:'Allow',Action:['dynamodb:GetItem','dynamodb:PutItem'],Resource:tableArn,Condition:{'ForAllValues:StringLike':{'dynamodb:LeadingKeys':['TRIP#*','CODE#*','COMMAND#*']}}},lookupSecret]})),
   {name:"fn-registrar-operacion-cuenta-v1",method:"POST",path:"/pagos/cuentas/{id}/operaciones",public:false,timeout:15,policies:[
     activePlanCheck,
-    {Effect:"Allow",Action:["dynamodb:GetItem"],Resource:tableArn,Condition:{"ForAllValues:StringLike":{"dynamodb:LeadingKeys":["TRIP#*","ACCOUNT#*","COMMAND#*","REFERENCE#*"]}}},
-    {Effect:"Allow",Action:["dynamodb:PutItem"],Resource:tableArn,Condition:{"ForAllValues:StringLike":{"dynamodb:LeadingKeys":["ACCOUNT#*","TRIP#*","COMMAND#*","REFERENCE#*","RECEIPT#*","JOB#*","CASH#*"]}}},
+    {Effect:"Allow",Action:["dynamodb:GetItem"],Resource:tableArn,Condition:{"ForAllValues:StringLike":{"dynamodb:LeadingKeys":["TRIP#*","ACCOUNT#*","COMMAND#*","REFERENCE#*","RECEIPT#*","TAX_REQUEST#*"]}}},
+    {Effect:"Allow",Action:["dynamodb:PutItem"],Resource:tableArn,Condition:{"ForAllValues:StringLike":{"dynamodb:LeadingKeys":["ACCOUNT#*","TRIP#*","COMMAND#*","REFERENCE#*","RECEIPT#*","JOB#*","CASH#*","TAX_REQUEST#*","TAX_QUEUE#PENDING"]}}},
+    // Anulación de efectivo: marca el comprobante (RECEIPT#/ACCOUNT#) y retira la solicitud tributaria pendiente de la cola.
+    {Effect:"Allow",Action:["dynamodb:UpdateItem"],Resource:tableArn,Condition:{"ForAllValues:StringLike":{"dynamodb:LeadingKeys":["RECEIPT#*","ACCOUNT#*"]}}},
+    {Effect:"Allow",Action:["dynamodb:DeleteItem"],Resource:tableArn,Condition:{"ForAllValues:StringEquals":{"dynamodb:LeadingKeys":["TAX_QUEUE#PENDING"]}}},
   ]},
   {name:"fn-crear-checkout-cuota-v1",method:"POST",path:"/pagos/portal/checkout",public:false,timeout:29,policies:[
     activePlanCheck,

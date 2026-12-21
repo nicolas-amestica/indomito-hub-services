@@ -18,16 +18,22 @@ type TripCashMovement struct {
 	Outflows   int64  `json:"outflows"`
 	Net        int64  `json:"net"`
 	ActualFees int64  `json:"actualFees"`
+	// CashInflows y CashOutflows detallan el efectivo; Net los incluye.
+	CashInflows  int64 `json:"cashInflows"`
+	CashOutflows int64 `json:"cashOutflows"`
 }
 
 type ConsolidatedCashView struct {
-	From       string             `json:"from"`
-	To         string             `json:"to"`
-	Inflows    int64              `json:"inflows"`
-	Outflows   int64              `json:"outflows"`
-	Net        int64              `json:"net"`
-	ActualFees int64              `json:"actualFees"`
-	Trips      []TripCashMovement `json:"trips"`
+	From       string `json:"from"`
+	To         string `json:"to"`
+	Inflows    int64  `json:"inflows"`
+	Outflows   int64  `json:"outflows"`
+	Net        int64  `json:"net"`
+	ActualFees int64  `json:"actualFees"`
+	// CashInflows y CashOutflows detallan el efectivo; Net los incluye.
+	CashInflows  int64              `json:"cashInflows"`
+	CashOutflows int64              `json:"cashOutflows"`
+	Trips        []TripCashMovement `json:"trips"`
 }
 
 func (s Service) ConsolidatedCash(ctx context.Context, from, to string) (ConsolidatedCashView, error) {
@@ -73,7 +79,7 @@ func (s Service) ConsolidatedCash(ctx context.Context, from, to string) (Consoli
 		if err != nil {
 			return ConsolidatedCashView{}, err
 		}
-		trip := TripCashMovement{TripID: tripID, Inflows: period.Inflows, Outflows: period.Outflows, Net: period.Inflows - period.Outflows}
+		trip := TripCashMovement{TripID: tripID, Inflows: period.Inflows, Outflows: period.Outflows, Net: period.Inflows - period.Outflows + period.CashInflows - period.CashOutflows, CashInflows: period.CashInflows, CashOutflows: period.CashOutflows}
 		for _, event := range events {
 			for _, entry := range event.Entries {
 				if entry.Account == "PAYMENT_FEES" && entry.Amount > 0 {
@@ -84,9 +90,11 @@ func (s Service) ConsolidatedCash(ctx context.Context, from, to string) (Consoli
 		view.Inflows += trip.Inflows
 		view.Outflows += trip.Outflows
 		view.ActualFees += trip.ActualFees
+		view.CashInflows += trip.CashInflows
+		view.CashOutflows += trip.CashOutflows
 		view.Trips = append(view.Trips, trip)
 	}
-	view.Net = view.Inflows - view.Outflows
+	view.Net = view.Inflows - view.Outflows + view.CashInflows - view.CashOutflows
 	sort.Slice(view.Trips, func(i, j int) bool { return view.Trips[i].TripID < view.Trips[j].TripID })
 	return view, nil
 }

@@ -82,6 +82,9 @@ func issuePaymentPortal(config PaymentAccessConfig, contractID ...string) (*doma
 // paymentApprovalWrites se agrega a la misma transacción del contrato y su auditoría.
 // La unicidad del código es condicional y global. No crea deudas ni acredita ingresos.
 func paymentApprovalWrites(table string, item domain.Item, config PaymentAccessConfig) ([]types.TransactWriteItem, error) {
+	if item.Content.EffectivePaymentMode() == domain.PaymentModeManual {
+		return manualApprovalWrites(table, item)
+	}
 	portal := item.Content.PaymentPortal
 	if table == "" || portal == nil || len(portal.TripCode) != 6 || item.Status != domain.StatusApproved || item.PDFDocument == nil {
 		return nil, errors.New("aprobación de pagos incompleta")
@@ -106,4 +109,18 @@ func paymentApprovalWrites(table string, item domain.Item, config PaymentAccessC
 		writes = append(writes, types.TransactWriteItem{Put: &types.Put{TableName: &table, Item: raw, ConditionExpression: aws.String("attribute_not_exists(pk)")}})
 	}
 	return writes, nil
+}
+
+// manualApprovalWrites records only the TRIP#<id>/APPROVAL row for a MANUAL contract.
+// It writes no CODE# reservation and carries no tripCode/codeKey: the contract has no
+// payment portal. The row is marked paymentMode=MANUAL so api-payment can branch on it.
+func manualApprovalWrites(table string, item domain.Item) ([]types.TransactWriteItem, error) {
+	if table == "" || item.Status != domain.StatusApproved || item.PDFDocument == nil || item.Content.PaymentPortal != nil {
+		return nil, errors.New("aprobación de pagos incompleta")
+	}
+	raw, err := attributevalue.MarshalMap(map[string]any{"pk": "TRIP#" + item.ID, "sk": "APPROVAL", "schemaVersion": 1, "type": "CONTRACT_APPROVED", "paymentMode": string(domain.PaymentModeManual), "contractId": item.ID, "contractVersion": item.Version, "pdfSHA256": item.PDFDocument.SHA256, "policyVersion": item.Content.Payments.Conditions.RefundPolicyVersion, "approvedAt": item.ApprovedAt, "approvedBy": item.ApprovedBy, "status": "PENDING_SETUP"})
+	if err != nil {
+		return nil, err
+	}
+	return []types.TransactWriteItem{{Put: &types.Put{TableName: &table, Item: raw, ConditionExpression: aws.String("attribute_not_exists(pk)")}}}, nil
 }

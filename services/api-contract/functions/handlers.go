@@ -238,6 +238,9 @@ func updateContract(ctx context.Context, req events.APIGatewayV2HTTPRequest, app
 			return errorResponse(http.StatusConflict, "La modalidad no coincide con la revisión fijada al contrato."), nil
 		}
 	}
+	if current.TemplateRevisionID == "" && body.Content.EffectivePaymentMode() == domain.PaymentModeManual {
+		return errorResponse(http.StatusConflict, "La modalidad MANUAL requiere una revisión de plantilla fijada al contrato."), nil
+	}
 	if body.Status == "" {
 		body.Status = current.Status
 	}
@@ -276,7 +279,8 @@ func updateContract(ctx context.Context, req events.APIGatewayV2HTTPRequest, app
 	current.Version++
 	var paymentConfig PaymentAccessConfig
 	if body.Status == domain.StatusApproved {
-		if app.Config.PaymentsTableName != "" {
+		// MANUAL (cash only) neither needs the payment portal config nor issues a trip code.
+		if app.Config.PaymentsTableName != "" && current.Content.EffectivePaymentMode() != domain.PaymentModeManual {
 			paymentConfig, err = app.PaymentAccess(ctx)
 			if err != nil {
 				return errorResponse(503, "La configuración del portal de pagos no está disponible; el contrato no fue aprobado."), nil

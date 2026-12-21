@@ -68,6 +68,8 @@ type TaxDocumentRequest struct {
 	DeliveryUpdatedAt *time.Time         `json:"deliveryUpdatedAt,omitempty" dynamodbav:"deliveryUpdatedAt,omitempty"`
 	ReissuesRequest   string             `json:"reissuesRequest,omitempty" dynamodbav:"reissuesRequest,omitempty"`
 	ReissuedBy        string             `json:"reissuedBy,omitempty" dynamodbav:"reissuedBy,omitempty"`
+	PaymentMethod     string             `json:"paymentMethod,omitempty" dynamodbav:"paymentMethod,omitempty"`
+	CancelledReason   string             `json:"cancelledReason,omitempty" dynamodbav:"cancelledReason,omitempty"`
 }
 
 type TaxDocumentItem struct {
@@ -179,6 +181,9 @@ func (a TaxDocumentsApp) Handle(ctx context.Context, req events.APIGatewayV2HTTP
 	if req.PathParameters["action"] == "emision" && req.RequestContext.HTTP.Method == "POST" {
 		if a.IssueNow == nil {
 			return adminFailure(req, 503, "PAYMENT_SERVICE_UNAVAILABLE")
+		}
+		if err := a.promoteCashTaxRequest(ctx, requestID); err != nil {
+			return adminFailure(req, 409, "PAYMENT_STATE_CONFLICT")
 		}
 		if err := a.IssueNow(ctx, requestID); err != nil {
 			log.Printf("manual tax document issuance failed: requestId=%s error=%v", requestID, err)
@@ -496,4 +501,28 @@ func (a TaxDocumentsApp) download(ctx context.Context, req events.APIGatewayV2HT
 		return adminFailure(req, 503, "PAYMENT_SERVICE_UNAVAILABLE")
 	}
 	return lambdautil.SuccessResponseWithHeaders(200, map[string]any{"url": url, "expiresIn": 120}, map[string]string{"cache-control": "no-store"})
+}
+
+// promoteCashTaxRequest moves a pending cash tax request to READY right before an explicit
+// SII issuance. Both the canonical row and its queue projection change in one transaction.
+// The in-place update is a MODIFY stream event, so the automatic INSERT-only worker never
+// reacts to it; the explicit issuance in the same request is the only issuer.
+func (a TaxDocumentsApp) promoteCashTaxRequest(ctx context.Context, requestID string) error {
+	row, err := a.Accounts.read(ctx, "TAX_REQUEST#"+requestID, "META")
+	if err != nil || row.TaxRequest == nil || row.TaxRequest.PaymentMethod != paymentMethodCash || row.TaxRequest.Status != taxStatusPending {
+		return nil
+	}
+	ready := *row.TaxRequest
+	ready.Status = taxStatusReady
+	pending := map[string]types.AttributeValue{":pending": &types.AttributeValueMemberS{Value: taxStatusPending}}
+	canonical, err := a.Accounts.put(record{PK: row.PK, SK: row.SK, TaxRequest: &ready, Status: ready.Status, AccountID: ready.AccountID, TripID: ready.TripID}, "#status = :pending", pending)
+	if err != nil {
+		return err
+	}
+	queue, err := a.Accounts.put(record{PK: "TAX_QUEUE#PENDING", SK: ready.RequestedAt.UTC().Format(time.RFC3339Nano) + "#" + ready.RequestID, TaxRequest: &ready, Status: ready.Status, AccountID: ready.AccountID, TripID: ready.TripID}, "#status = :pending", pending)
+	if err != nil {
+		return err
+	}
+	_, err = a.Accounts.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{canonical, queue}})
+	return err
 }

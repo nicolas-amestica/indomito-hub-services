@@ -18,6 +18,8 @@ type Participant struct {
 const (
 	PaymentModeIndividual = "INDIVIDUAL"
 	PaymentModeGroup      = "GROUP"
+	// PaymentModeManual identifica cuentas pagadas exclusivamente en efectivo y registradas por personal.
+	PaymentModeManual = "MANUAL"
 )
 
 type Startup struct {
@@ -45,7 +47,10 @@ func Start(s Startup) ([]Account, error) {
 	if s.PaymentMode == "" {
 		s.PaymentMode = PaymentModeIndividual
 	}
-	if s.PaymentMode != PaymentModeIndividual && s.PaymentMode != PaymentModeGroup {
+	if s.PaymentMode != PaymentModeIndividual && s.PaymentMode != PaymentModeGroup && s.PaymentMode != PaymentModeManual {
+		return nil, ErrInvalid
+	}
+	if s.PaymentMode == PaymentModeManual && len(s.LookupKeys) > 0 {
 		return nil, ErrInvalid
 	}
 	if !s.Approved || s.TripID == "" || s.ContractID == "" || s.ContractVersion < 1 || s.DepositAgreed < 0 || s.FreeCount < 0 || len(s.DueDates) < 1 || len(s.DueDates) > 120 || s.DaysBeforeDeparture < 0 || s.DaysBeforeDeparture > 365 {
@@ -67,11 +72,11 @@ func Start(s Startup) ([]Account, error) {
 			return nil, ErrInvalid
 		}
 	}
-	if s.PaymentMode == PaymentModeGroup {
+	if s.PaymentMode == PaymentModeGroup || s.PaymentMode == PaymentModeManual {
 		if s.TotalAmount < 1 || s.TotalAmount > MaxAmount || s.DepositAgreed > s.TotalAmount {
 			return nil, ErrInvalid
 		}
-		account := Account{ID: s.ContractID, TripID: s.TripID, ParticipantID: s.ContractID, PaymentMode: PaymentModeGroup, InstitutionName: s.InstitutionName, Course: s.Course, Season: s.Season, Version: 1, Active: true, DepositAgreed: s.DepositAgreed, Installments: make([]Installment, 0, len(s.DueDates))}
+		account := Account{ID: s.ContractID, TripID: s.TripID, ParticipantID: s.ContractID, PaymentMode: s.PaymentMode, InstitutionName: s.InstitutionName, Course: s.Course, Season: s.Season, Version: 1, Active: true, DepositAgreed: s.DepositAgreed, Installments: make([]Installment, 0, len(s.DueDates))}
 		balance := s.TotalAmount - s.DepositAgreed
 		for index, dueDate := range s.DueDates {
 			account.Installments = append(account.Installments, Installment{ID: fmt.Sprintf("%04d", index+1), DueDate: dueDate, Original: shareFirst(balance, len(s.DueDates), index)})

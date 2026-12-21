@@ -51,6 +51,10 @@ type Command struct {
 	ResolvedAttemptID  string `json:",omitempty"`
 	ReceiptEmail       string `json:",omitempty"`
 	PaymentSessionID   string `json:",omitempty"`
+	// CashEmails lists additional receipt recipients for cash payments; the first one is ReceiptEmail.
+	CashEmails []string `json:",omitempty"`
+	// VoidReceiptID identifies the cash receipt cancelled by this command.
+	VoidReceiptID string `json:",omitempty"`
 }
 
 // ErrReplayMismatch impide reutilizar una clave de idempotencia con otra entrada.
@@ -131,6 +135,10 @@ type record struct {
 	AccessAudit          *collection.Audit              `dynamodbav:"accessAudit,omitempty"`
 	TaxRequest           *TaxDocumentRequest            `dynamodbav:"taxRequest,omitempty"`
 	PublicTaxDocument    *PublicTaxDocument             `dynamodbav:"publicTaxDocument,omitempty"`
+	PaymentMethod        string                         `dynamodbav:"paymentMethod,omitempty"`
+	Voided               bool                           `dynamodbav:"voided,omitempty"`
+	VoidedAt             string                         `dynamodbav:"voidedAt,omitempty"`
+	VoidReason           string                         `dynamodbav:"voidReason,omitempty"`
 }
 
 type PaymentTerms struct {
@@ -352,7 +360,7 @@ func (s Service) Apply(ctx context.Context, command Command, transition func(col
 		}
 		receipt := record{PK: "RECEIPT#" + command.ReceiptID, SK: "META", ReceiptID: command.ReceiptID, ReceiptEmail: command.ReceiptEmail, Event: &c.Event, Status: "PENDING_DOCUMENT", DocumentVersion: currentReceiptDocumentVersion}
 		rows = append(rows, receipt)
-		rows = append(rows, record{PK: "ACCOUNT#" + a.ID, SK: "RECEIPT#" + command.ReceiptID, ReceiptID: command.ReceiptID, AccountID: a.ID, Event: &collection.Event{Type: c.Event.Type, Amount: c.Event.Amount, EffectiveDate: c.Event.EffectiveDate}})
+		rows = append(rows, record{PK: "ACCOUNT#" + a.ID, SK: "RECEIPT#" + command.ReceiptID, ReceiptID: command.ReceiptID, AccountID: a.ID, PaymentMethod: paymentMethodOf(c.Event.Reference), Event: &collection.Event{Type: c.Event.Type, Amount: c.Event.Amount, EffectiveDate: c.Event.EffectiveDate}})
 		rows = append(rows, record{PK: "JOB#" + c.Event.RecordedAt.UTC().Format("2006-01-02"), SK: "PENDING#" + command.ReceiptID, ReceiptID: command.ReceiptID, Status: "PENDING"})
 	}
 	if command.ConfirmedAttemptID != "" {
@@ -381,6 +389,11 @@ func (s Service) Apply(ctx context.Context, command Command, transition func(col
 			record{PK: "TAX_QUEUE#PENDING", SK: tax.RequestedAt.UTC().Format(time.RFC3339Nano) + "#" + tax.RequestID, TaxRequest: &tax, Status: tax.Status, AccountID: tax.AccountID, TripID: tax.TripID},
 		)
 	}
+	cashRows, err := cashCommandRecords(command, c.Event)
+	if err != nil {
+		return collection.Change{}, err
+	}
+	rows = append(rows, cashRows...)
 	rows = append(rows, cashProjectionRecords(c.Event)...)
 	// La lectura previa no basta: un anexo puede bloquear el plan antes del commit.
 	// Esta condición participa en la misma transacción que el saldo y el diario.
@@ -416,6 +429,11 @@ func (s Service) Apply(ctx context.Context, command Command, transition func(col
 		}
 		writes = append(writes, types.TransactWriteItem{ConditionCheck: &types.ConditionCheck{TableName: &s.Table, Key: key("TRIP#"+a.TripID, "SETTLEMENT#khipu:"+paymentID), ConditionExpression: aws.String("settlement.SettledGross = :zero"), ExpressionAttributeValues: map[string]types.AttributeValue{":zero": &types.AttributeValueMemberN{Value: "0"}}}})
 	}
+	voidWrites, err := s.cashVoidWrites(ctx, command, a, c)
+	if err != nil {
+		return collection.Change{}, err
+	}
+	writes = append(writes, voidWrites...)
 	_, err = s.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: writes})
 	if err == nil {
 		return c, nil

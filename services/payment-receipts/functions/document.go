@@ -29,6 +29,21 @@ var receiptBoldFont []byte
 
 var receiptIDPattern = regexp.MustCompile(`^[0-7][0-9A-HJKMNP-TV-Z]{25}$`)
 
+const cashReferencePrefix = "cash:"
+
+// validCashEvent accepts only manual cash events that debit the CASH account.
+func validCashEvent(event *financialEvent) bool {
+	if (event.Type != "PAYMENT_RECEIVED" && event.Type != "DEPOSIT_RECEIVED") || event.PaymentMode != "MANUAL" {
+		return false
+	}
+	for _, entry := range event.Entries {
+		if entry.Account == "CASH" && entry.Amount > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func buildReceiptModel(row receiptRow) (receiptModel, error) {
 	if row.Event == nil || !receiptIDPattern.MatchString(row.ReceiptID) {
 		return receiptModel{}, errors.New("INVALID_RECEIPT")
@@ -37,6 +52,10 @@ func buildReceiptModel(row receiptRow) (receiptModel, error) {
 	groupDeposit := event.Type == "GROUP_DEPOSIT_RECEIVED"
 	group := groupDeposit
 	allowed := event.Type == "PAYMENT_RECEIVED" || event.Type == "PAYMENT_REQUIRES_REVIEW" || event.Type == "DEPOSIT_RECEIVED" || group
+	cash := strings.HasPrefix(event.Reference, cashReferencePrefix)
+	if cash && !validCashEvent(event) {
+		return receiptModel{}, errors.New("INVALID_RECEIPT")
+	}
 	version := row.DocumentVersion
 	if version == 0 {
 		version = 1
@@ -46,7 +65,7 @@ func buildReceiptModel(row receiptRow) (receiptModel, error) {
 		return receiptModel{}, errors.New("INVALID_RECEIPT")
 	}
 	name, document := strings.TrimSpace(row.PassengerName), strings.TrimSpace(row.PassengerDocument)
-	if version >= 2 && version <= 3 && !group && (name == "" || document == "") {
+	if version >= 2 && version <= 3 && !group && !cash && (name == "" || document == "") {
 		return receiptModel{}, errors.New("INVALID_RECEIPT")
 	}
 	verificationURL := ""
@@ -56,7 +75,7 @@ func buildReceiptModel(row receiptRow) (receiptModel, error) {
 			return receiptModel{}, errors.New("INVALID_RECEIPT_VERIFICATION_URL")
 		}
 	}
-	return receiptModel{ID: row.ReceiptID, AccountID: event.AccountID, TripID: event.TripID, PaymentMode: event.PaymentMode, InstitutionName: strings.TrimSpace(event.InstitutionName), Course: strings.TrimSpace(event.Course), Season: strings.TrimSpace(event.Season), InstallmentNumber: event.InstallmentNumber, Amount: event.Amount, EffectiveDate: event.EffectiveDate, RecordedAt: event.RecordedAt.UTC(), Review: event.Type == "PAYMENT_REQUIRES_REVIEW", Deposit: event.Type == "DEPOSIT_RECEIVED", GroupDeposit: groupDeposit, Version: version, PassengerName: name, PassengerDocument: document, VerificationURL: verificationURL}, nil
+	return receiptModel{ID: row.ReceiptID, AccountID: event.AccountID, TripID: event.TripID, PaymentMode: event.PaymentMode, InstitutionName: strings.TrimSpace(event.InstitutionName), Course: strings.TrimSpace(event.Course), Season: strings.TrimSpace(event.Season), InstallmentNumber: event.InstallmentNumber, Amount: event.Amount, EffectiveDate: event.EffectiveDate, RecordedAt: event.RecordedAt.UTC(), Review: event.Type == "PAYMENT_REQUIRES_REVIEW", Deposit: event.Type == "DEPOSIT_RECEIVED", GroupDeposit: groupDeposit, Cash: cash, Version: version, PassengerName: name, PassengerDocument: document, VerificationURL: verificationURL}, nil
 }
 
 func renderReceipt(model receiptModel) (renderedDocument, error) {
@@ -75,9 +94,12 @@ func renderReceipt(model receiptModel) (renderedDocument, error) {
 	writePDFText(pdf, "bold", 11, 28, 28, 28, 48, 178, "Comprobante de registro de pago")
 	writePDFText(pdf, "regular", 10, 28, 28, 28, 48, 196, "Este documento no es una boleta ni una factura emitida por el SII.")
 
+	if model.Cash {
+		writePDFText(pdf, "bold", 10, 28, 28, 28, 48, 212, "Pago en efectivo · Medio de pago: Efectivo")
+	}
 	identity := model.AccountID
 	label := "Cuenta del pasajero"
-	if model.PaymentMode == "GROUP" {
+	if model.PaymentMode == "GROUP" || model.Cash {
 		label = "Cuenta grupal"
 		identity = strings.Join([]string{model.InstitutionName, model.Course, model.Season}, " · ")
 	} else if model.GroupDeposit {
@@ -91,7 +113,14 @@ func renderReceipt(model receiptModel) (renderedDocument, error) {
 	if model.InstallmentNumber > 0 {
 		concept = fmt.Sprintf("Pago %d de gira %s", model.InstallmentNumber, model.TripID)
 	}
-	if model.PaymentMode == "GROUP" {
+	if model.Cash {
+		concept = "Pago recibido en efectivo"
+		if model.Deposit {
+			concept = "Abono recibido en efectivo"
+		} else if model.InstallmentNumber > 0 {
+			concept = fmt.Sprintf("Cuota %d recibida en efectivo", model.InstallmentNumber)
+		}
+	} else if model.PaymentMode == "GROUP" {
 		concept = fmt.Sprintf("Cuota grupal %d recibida", model.InstallmentNumber)
 	} else if model.GroupDeposit {
 		concept = "Abono grupal recibido y asignado"

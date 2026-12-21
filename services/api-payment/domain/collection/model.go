@@ -132,7 +132,10 @@ func begin(a Account, audit Audit, kind string) (Change, error) {
 
 // Validate comprueba invariantes antes de aceptar o persistir una transición.
 func (a Account) Validate() error {
-	if a.ID == "" || a.TripID == "" || a.ParticipantID == "" || (a.EffectivePaymentMode() != PaymentModeIndividual && a.EffectivePaymentMode() != PaymentModeGroup) || a.Version < 1 || len(a.Installments) > 120 {
+	if a.ID == "" || a.TripID == "" || a.ParticipantID == "" || (a.EffectivePaymentMode() != PaymentModeIndividual && a.EffectivePaymentMode() != PaymentModeGroup && a.EffectivePaymentMode() != PaymentModeManual) || a.Version < 1 || len(a.Installments) > 120 {
+		return ErrInvalid
+	}
+	if a.EffectivePaymentMode() == PaymentModeManual && (a.OpenAttemptID != "" || a.ReviewAttemptID != "") {
 		return ErrInvalid
 	}
 	for _, n := range []int64{a.DepositAgreed, a.DepositReceived, a.UnappliedReceived, a.ReviewedUnapplied, a.WithdrawalRefundApproved, a.UnappliedRefundApproved, a.Refunded} {

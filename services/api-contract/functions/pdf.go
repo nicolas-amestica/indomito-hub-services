@@ -216,7 +216,7 @@ func discountNotice(c domain.Content) string {
 
 // portalNotice devuelve las instrucciones del portal de pagos, o vacío mientras no se emita.
 func portalNotice(c domain.Content) string {
-	if c.PaymentPortal == nil {
+	if c.PaymentPortal == nil || c.EffectivePaymentMode() == domain.PaymentModeManual {
 		return ""
 	}
 	if c.EffectivePaymentMode() == domain.PaymentModeGroup {
@@ -278,6 +278,7 @@ func templateValues(c domain.Content) map[string]string {
 		"payments.dueDayNotice":                     dueDayNotice(c),
 		"payments.discountNotice":                   discountNotice(c),
 		"payments.portalNotice":                     portalNotice(c),
+		"payments.bankAccount.email":                fallback(p.BankAccount.Email),
 		"conditions.depositPercentageWithFlight":    strconv.Itoa(co.DepositPercentageWithFlight),
 		"conditions.depositPercentageWithoutFlight": strconv.Itoa(co.DepositPercentageWithoutFlight),
 		"conditions.specialProgramDeposit":          money(co.SpecialProgramDeposit),
@@ -349,12 +350,19 @@ func buildClauses(c domain.Content) []clause {
 		paymentClause += " " + notice
 	}
 	paymentClause += fmt.Sprintf(" El viaje debe estar pagado como máximo %d días antes de la salida. Si el dólar supera %s, el viaje deberá reprogramarse o pagarse la diferencia.", p.DaysBeforePayment, money(p.MaxExchangeRate))
+	if c.EffectivePaymentMode() == domain.PaymentModeManual {
+		paymentClause += fmt.Sprintf(" El pago se efectuará exclusivamente en efectivo; en caso de pagar con otro medio de pago, la cuota quedará sin efecto del descuento. Enviar comprobante a %s.", p.BankAccount.Email)
+	}
 	if notice := portalNotice(c); notice != "" {
 		paymentClause += " " + notice
 	}
 	rosterClause := "El Operador habilitará a los Representantes o al Pasajero el acceso a un portal en línea para registrar y actualizar la lista de pasajeros del programa. Es responsabilidad exclusiva del Pasajero y de los Representantes mantener dicha lista completa, veraz y al día, con todos los datos exigidos. La lista registrada es la que se presentará en pasos fronterizos y trámites aduaneros. Cualquier omisión, dato faltante o desactualización y sus consecuencias serán de exclusiva responsabilidad del Pasajero y de los Representantes."
 	if co.RefundPolicyVersion >= 2 {
-		rosterClause = "Los Representantes deberán entregar información completa y veraz de los pasajeros e informar oportunamente cualquier cambio. Las altas, bajas y sustituciones se formalizarán mediante anexo aprobado por las partes, sin alterar el contrato original ni transferir pagos automáticamente. El portal de pagos permite consultar y pagar cuotas; no habilita modificaciones de la nómina. Antes de la salida, las partes revisarán la nómina vigente para los trámites del viaje."
+		portalSentence := " El portal de pagos permite consultar y pagar cuotas; no habilita modificaciones de la nómina."
+		if c.EffectivePaymentMode() == domain.PaymentModeManual {
+			portalSentence = ""
+		}
+		rosterClause = "Los Representantes deberán entregar información completa y veraz de los pasajeros e informar oportunamente cualquier cambio. Las altas, bajas y sustituciones se formalizarán mediante anexo aprobado por las partes, sin alterar el contrato original ni transferir pagos automáticamente." + portalSentence + " Antes de la salida, las partes revisarán la nómina vigente para los trámites del viaje."
 	}
 	clauses := []clause{
 		{1, "PRIMERO:", fmt.Sprintf("El Operador y el Pasajero han convenido la realización de un programa de viaje con destino a %s, %s, partiendo desde %s, domiciliado en %s, y retornando al mismo lugar de origen. El programa detallado ha sido firmado por los comparecientes y forma parte integrante de este contrato por acuerdo unánime de ambas partes.", fallback(t.Destination), travelDates, fallback(t.DeparturePoint), fallback(c.Institution.Address))},

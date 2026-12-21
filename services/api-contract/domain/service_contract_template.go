@@ -153,6 +153,7 @@ func TemplateVariables() (int, []TemplateVariable) {
 		TemplateVariable{Key: "payments.dueDayNotice", Description: "Aviso del día de vencimiento (vacío si no aplica)", Type: "text", Group: payments},
 		TemplateVariable{Key: "payments.discountNotice", Description: "Aviso de descuento por pago en efectivo (vacío si no aplica)", Type: "text", Group: payments},
 		TemplateVariable{Key: "payments.portalNotice", Description: "Instrucciones del portal de pagos (vacío si aún no se emite)", Type: "text", Group: payments},
+		TemplateVariable{Key: "payments.bankAccount.email", Description: "Correo para enviar comprobantes de pago", Type: "text", Group: payments},
 		TemplateVariable{Key: "conditions.depositPercentageWithFlight", Description: "Porcentaje de reserva con aéreos", Type: "integer", Group: conditions},
 		TemplateVariable{Key: "conditions.depositPercentageWithoutFlight", Description: "Porcentaje de reserva sin aéreos", Type: "integer", Group: conditions},
 		TemplateVariable{Key: "conditions.specialProgramDeposit", Description: "Reserva por persona en programas especiales", Type: "money", Group: conditions},
@@ -196,8 +197,8 @@ func ValidateTemplateRevision(revision TemplateRevision) error {
 	if revision.Type != TemplateTypeServiceContract {
 		return errors.New("el tipo de plantilla debe ser SERVICE_CONTRACT")
 	}
-	if revision.PaymentMode != PaymentModeIndividual && revision.PaymentMode != PaymentModeGroup {
-		return errors.New("la modalidad debe ser INDIVIDUAL o GROUP")
+	if revision.PaymentMode != PaymentModeIndividual && revision.PaymentMode != PaymentModeGroup && revision.PaymentMode != PaymentModeManual {
+		return errors.New("la modalidad debe ser INDIVIDUAL, GROUP o MANUAL")
 	}
 	if len(revision.Clauses) == 0 {
 		return errors.New("la plantilla debe contener clausulas")

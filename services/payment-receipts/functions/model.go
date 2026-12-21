@@ -16,24 +16,35 @@ type financialEvent struct {
 	Amount            int64     `dynamodbav:"Amount"`
 	EffectiveDate     string    `dynamodbav:"EffectiveDate"`
 	RecordedAt        time.Time `dynamodbav:"RecordedAt"`
+	// Reference is the provider or ledger reference; the "cash:" prefix marks a cash payment.
+	Reference string           `dynamodbav:"Reference"`
+	Entries   []financialEntry `dynamodbav:"Entries"`
+}
+
+// financialEntry is one ledger line of a financial event (debits positive, credits negative).
+type financialEntry struct {
+	Account string `dynamodbav:"Account"`
+	Amount  int64  `dynamodbav:"Amount"`
 }
 
 type receiptRow struct {
-	PK                string          `dynamodbav:"pk"`
-	SK                string          `dynamodbav:"sk"`
-	ReceiptID         string          `dynamodbav:"receiptId"`
-	DeliveryID        string          `dynamodbav:"deliveryId"`
-	ReceiptEmail      string          `dynamodbav:"receiptEmail"`
-	Status            string          `dynamodbav:"status"`
-	DeliveryMode      string          `dynamodbav:"deliveryMode"`
-	DeliveryAttempts  int64           `dynamodbav:"deliveryAttempts"`
-	LeaseOwner        string          `dynamodbav:"leaseOwner"`
-	DocumentKey       string          `dynamodbav:"documentKey"`
-	DocumentSHA256    string          `dynamodbav:"documentSha256"`
-	DocumentVersion   int64           `dynamodbav:"documentVersion"`
-	PassengerName     string          `dynamodbav:"passengerName"`
-	PassengerDocument string          `dynamodbav:"passengerDocument"`
-	Event             *financialEvent `dynamodbav:"event"`
+	PK                string `dynamodbav:"pk"`
+	SK                string `dynamodbav:"sk"`
+	ReceiptID         string `dynamodbav:"receiptId"`
+	DeliveryID        string `dynamodbav:"deliveryId"`
+	ReceiptEmail      string `dynamodbav:"receiptEmail"`
+	Status            string `dynamodbav:"status"`
+	DeliveryMode      string `dynamodbav:"deliveryMode"`
+	DeliveryAttempts  int64  `dynamodbav:"deliveryAttempts"`
+	LeaseOwner        string `dynamodbav:"leaseOwner"`
+	DocumentKey       string `dynamodbav:"documentKey"`
+	DocumentSHA256    string `dynamodbav:"documentSha256"`
+	DocumentVersion   int64  `dynamodbav:"documentVersion"`
+	PassengerName     string `dynamodbav:"passengerName"`
+	PassengerDocument string `dynamodbav:"passengerDocument"`
+	// Voided is set on the RECEIPT#id/META row when the underlying payment was voided.
+	Voided bool            `dynamodbav:"voided"`
+	Event  *financialEvent `dynamodbav:"event"`
 }
 
 type receiptModel struct {
@@ -43,7 +54,7 @@ type receiptModel struct {
 	InstallmentNumber                                                      int
 	Amount                                                                 int64
 	RecordedAt                                                             time.Time
-	Review, Deposit, GroupDeposit                                          bool
+	Review, Deposit, GroupDeposit, Cash                                    bool
 	Version                                                                int64
 }
 
@@ -61,4 +72,6 @@ const (
 	statusSent           = "SENT"
 	statusDocumentReady  = "DOCUMENT_READY"
 	statusDeliveryFailed = "DELIVERY_FAILED"
+	// statusVoided is the terminal job result for a voided receipt: nothing is sent and the job does not fail.
+	statusVoided = "VOIDED"
 )

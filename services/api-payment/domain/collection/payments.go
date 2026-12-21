@@ -6,7 +6,7 @@ import "net/mail"
 func OpenAttempt(a Account, audit Audit, id, email string) (Change, Attempt, error) {
 	c, err := begin(a, audit, "PAYMENT_ATTEMPT_OPENED")
 	address, emailErr := mail.ParseAddress(email)
-	if err != nil || id == "" || emailErr != nil || address.Address != email || len(email) > 254 || !a.Active || a.Free {
+	if err != nil || id == "" || emailErr != nil || address.Address != email || len(email) > 254 || !a.Active || a.Free || a.EffectivePaymentMode() == PaymentModeManual {
 		return Change{}, Attempt{}, ErrInvalid
 	}
 	if a.OpenAttemptID != "" || a.RequiresPaymentReview() {
@@ -100,7 +100,7 @@ func ReverseProviderPayment(a Account, audit Audit, attempt Attempt, originalTyp
 // ConfirmPayment registra TODO ingreso verificado. La persistencia deduplica la referencia del proveedor.
 // Una confirmación tardía o discrepante queda como fondos no aplicados, sin perder el dinero recibido.
 func ConfirmPayment(a Account, audit Audit, attempt Attempt, amount int64, reference, effectiveDate string, manual bool) (Change, error) {
-	if attempt.ID == "" || attempt.AccountID != a.ID || amount <= 0 || amount > MaxAmount || reference == "" || !validDate(effectiveDate) {
+	if attempt.ID == "" || attempt.AccountID != a.ID || amount <= 0 || amount > MaxAmount || reference == "" || !validDate(effectiveDate) || a.EffectivePaymentMode() == PaymentModeManual {
 		return Change{}, ErrInvalid
 	}
 	c, err := begin(a, audit, "PAYMENT_RECEIVED")

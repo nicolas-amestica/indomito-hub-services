@@ -135,6 +135,8 @@ type PaymentMode string
 const (
 	PaymentModeIndividual PaymentMode = "INDIVIDUAL"
 	PaymentModeGroup      PaymentMode = "GROUP"
+	// PaymentModeManual is a cash-only contract: no Khipu checkout and no payment portal.
+	PaymentModeManual PaymentMode = "MANUAL"
 )
 
 // EffectivePaymentMode preserves compatibility with contracts created before paymentMode existed.
@@ -420,8 +422,8 @@ func ceilDivision(value, divisor int64) int64 {
 var rutPattern = regexp.MustCompile(`^(\d{7,8})-([0-9K])$`)
 
 func ValidateContent(content Content) error {
-	if mode := content.EffectivePaymentMode(); mode != PaymentModeIndividual && mode != PaymentModeGroup {
-		return errors.New("la modalidad de pago debe ser INDIVIDUAL o GROUP")
+	if mode := content.EffectivePaymentMode(); mode != PaymentModeIndividual && mode != PaymentModeGroup && mode != PaymentModeManual {
+		return errors.New("la modalidad de pago debe ser INDIVIDUAL, GROUP o MANUAL")
 	}
 	if err := validatePeople("representante de Giras Indomito", content.Representatives, false); err != nil {
 		return err

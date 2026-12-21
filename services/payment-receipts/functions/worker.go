@@ -43,6 +43,9 @@ func processReceipt(ctx context.Context, receiptID string, deps dependencies) (s
 	if err != nil {
 		return "", err
 	}
+	if row.Voided {
+		return statusVoided, nil
+	}
 	if row.Status == statusSent || row.Status == statusDeliveryFailed {
 		return row.Status, nil
 	}
@@ -113,6 +116,19 @@ func processJob(ctx context.Context, value job, deps dependencies) (string, erro
 	}
 	if !receiptIDPattern.MatchString(id) || !receiptIDPattern.MatchString(value.ReceiptID) || value.SK != "PENDING#"+id || !strings.HasPrefix(value.PK, "JOB#") || len(value.PK) != len("JOB#2006-01-02") {
 		return "", errors.New("JOB_RECEIPT_MISMATCH")
+	}
+	if value.DeliveryID != "" {
+		// The voided flag lives on RECEIPT#id/META, not on each DELIVERY# row.
+		parent, getErr := deps.store.get(ctx, value.ReceiptID)
+		if getErr != nil {
+			return "", getErr
+		}
+		if parent.Voided {
+			if err := deps.store.finishJob(ctx, strings.TrimPrefix(value.PK, "JOB#"), id, statusVoided, value.ReceiptID); err != nil {
+				return "", err
+			}
+			return statusVoided, nil
+		}
 	}
 	status, err := processReceipt(ctx, id, selected)
 	if err != nil {

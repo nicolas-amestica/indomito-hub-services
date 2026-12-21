@@ -29,6 +29,10 @@ type AccountOperationRequest struct {
 	Reference      string   `json:"reference"`
 	EffectiveDate  string   `json:"effectiveDate"`
 	Email          string   `json:"email"`
+	// Emails y ReceiptID solo aplican a operaciones de efectivo; se omiten del JSON cuando están vacíos
+	// para conservar la huella de comandos anteriores.
+	Emails    []string `json:"emails,omitempty"`
+	ReceiptID string   `json:"receiptId,omitempty"`
 }
 
 // Handle permite leer una cuenta o registrar movimientos confirmados por personal autorizado.
@@ -120,12 +124,40 @@ func (a AccountOperationsApp) Handle(ctx context.Context, req events.APIGatewayV
 				return domain.ConfirmRefund(current, audit, body.Amount, command.Reference, body.EffectiveDate)
 			}
 		}
+	case "RECORD_CASH_INSTALLMENT", "RECORD_CASH_DEPOSIT":
+		input, ok, prepareErr := a.prepareCashRecord(body, commandID, audit, &command)
+		if prepareErr != nil {
+			return domainFailure(req, prepareErr)
+		}
+		if !ok {
+			return adminFailure(req, 400, "INVALID_REQUEST")
+		}
+		transition = input.transition
+	case "VOID_CASH_PAYMENT":
+		input, ok, prepareErr := a.prepareCashVoid(ctx, id, body, commandID, audit, &command)
+		if prepareErr != nil {
+			return cashFailure(req, prepareErr)
+		}
+		if !ok {
+			return adminFailure(req, 400, "INVALID_REQUEST")
+		}
+		transition = input.transition
 	default:
 		return adminFailure(req, 400, "INVALID_REQUEST")
 	}
+	if body.Operation == "MANUAL_INSTALLMENT" || body.Operation == "RECORD_DEPOSIT" {
+		// Las cuentas MANUAL solo admiten efectivo: no se mezclan medios de pago.
+		bankTransition := transition
+		transition = func(current domain.Account) (domain.Change, error) {
+			if current.EffectivePaymentMode() == domain.PaymentModeManual {
+				return domain.Change{}, domain.ErrConflict
+			}
+			return bankTransition(current)
+		}
+	}
 	change, err := a.Accounts.Apply(ctx, command, transition)
 	if err != nil {
-		return domainFailure(req, err)
+		return cashFailure(req, err)
 	}
 	return lambdautil.SuccessResponseWithHeaders(200, change, map[string]string{"cache-control": "no-store"})
 }

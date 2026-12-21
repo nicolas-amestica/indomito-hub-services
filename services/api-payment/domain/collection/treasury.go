@@ -124,6 +124,10 @@ type CashPeriod struct {
 	Inflows  int64 `json:"inflows"`
 	Outflows int64 `json:"outflows"`
 	Closing  int64 `json:"closing"`
+	// CashInflows y CashOutflows registran el efectivo recibido o revertido por separado de Inflows/Outflows (banco).
+	// Closing incluye ambos medios.
+	CashInflows  int64 `json:"cashInflows"`
+	CashOutflows int64 `json:"cashOutflows"`
 }
 
 // ProjectCash reconstruye caja desde partidas verificadas y rechaza entradas duplicadas o desbalanceadas.
@@ -139,7 +143,7 @@ func ProjectCash(opening int64, from, to, tripID string, events []Event) (CashPe
 			return CashPeriod{}, ErrInvalid
 		}
 		seen[e.CommandID] = true
-		var balanced, bank int64
+		var balanced, bank, cash int64
 		for _, entry := range e.Entries {
 			if entry.Amount < -MaxAmount || entry.Amount > MaxAmount || entry.Account == "" {
 				return CashPeriod{}, ErrInvalid
@@ -148,11 +152,14 @@ func ProjectCash(opening int64, from, to, tripID string, events []Event) (CashPe
 			if entry.Account == "BANK" {
 				bank += entry.Amount
 			}
+			if entry.Account == CashAccount {
+				cash += entry.Amount
+			}
 		}
 		if balanced != 0 {
 			return CashPeriod{}, ErrInvalid
 		}
-		if bank == 0 {
+		if bank == 0 && cash == 0 {
 			continue
 		}
 		if !validDate(e.EffectiveDate) {
@@ -166,11 +173,16 @@ func ProjectCash(opening int64, from, to, tripID string, events []Event) (CashPe
 		} else {
 			p.Outflows -= bank
 		}
-		if p.Inflows > MaxAmount || p.Outflows > MaxAmount {
+		if cash > 0 {
+			p.CashInflows += cash
+		} else if cash < 0 {
+			p.CashOutflows -= cash
+		}
+		if p.Inflows > MaxAmount || p.Outflows > MaxAmount || p.CashInflows > MaxAmount || p.CashOutflows > MaxAmount {
 			return CashPeriod{}, ErrInvalid
 		}
 	}
-	p.Closing = p.Opening + p.Inflows - p.Outflows
+	p.Closing = p.Opening + p.Inflows - p.Outflows + p.CashInflows - p.CashOutflows
 	if p.Closing < -MaxAmount || p.Closing > MaxAmount {
 		return CashPeriod{}, ErrInvalid
 	}

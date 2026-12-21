@@ -423,6 +423,257 @@
           }
         }
       }
+    },
+    "/pagos/cuentas/{id}/operaciones": {
+      "post": {
+        "summary": "Registra una operación sobre la cuenta, incluidas las operaciones de efectivo de cuentas MANUAL",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AccountOperationRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Change con cuenta y evento. RECORD_CASH_* usa referencia cash:<ref>, asientos {CASH,+monto},{CUSTOMER_FUNDS,-monto}, eventos PAYMENT_RECEIVED/DEPOSIT_RECEIVED, crea el comprobante con un envío por correo y una solicitud tributaria pendiente (paymentMethod CASH) en la misma transacción. VOID_CASH_PAYMENT emite CASH_PAYMENT_VOIDED con asientos invertidos, marca el comprobante voided y cancela la solicitud tributaria pendiente. Idempotente por commandId."
+          },
+          "400": {
+            "description": "Cuerpo inválido, fecha futura o correos inválidos/duplicados"
+          },
+          "409": {
+            "description": "Versión desactualizada, cuenta no MANUAL, boleta ya emitida o registrada (anulación bloqueada), pago ya anulado o referencia ya usada"
+          },
+          "403": {
+            "description": "Solo administrador de pagos"
+          }
+        }
+      }
+    },
+    "/pagos/cuentas/{accountId}/comprobantes": {
+      "get": {
+        "summary": "Lista comprobantes de la cuenta",
+        "parameters": [
+          {
+            "name": "accountId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Items ReceiptSummary; aditivo: voided, voidedAt, paymentMethod y recipients (solo efectivo)."
+          },
+          "403": {
+            "description": "Solo administrador de pagos"
+          }
+        }
+      }
+    },
+    "/pagos/cuentas/{accountId}/comprobantes/{id}/reenvios": {
+      "post": {
+        "summary": "Reenvía un comprobante a uno o varios destinatarios",
+        "parameters": [
+          {
+            "name": "accountId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "commandId"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "commandId": {
+                    "type": "string",
+                    "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"
+                  },
+                  "email": {
+                    "type": "string",
+                    "format": "email",
+                    "description": "Compatibilidad: un destinatario."
+                  },
+                  "emails": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 5,
+                    "items": {
+                      "type": "string",
+                      "format": "email"
+                    },
+                    "description": "Normalizados a minúsculas y deduplicados. Excluyente con email."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Envelope {status:QUEUED, deliveryId (primero), deliveryIds[]}. Una entrega DELIVERY# por destinatario, idempotente por commandId+email.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "status": {
+                          "type": "string"
+                        },
+                        "deliveryId": {
+                          "type": "string"
+                        },
+                        "deliveryIds": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Cuerpo inválido"
+          },
+          "409": {
+            "description": "Comprobante anulado o commandId reutilizado con otra entrada"
+          },
+          "403": {
+            "description": "Solo administrador de pagos"
+          }
+        }
+      }
+    },
+    "/pagos/tesoreria/giras/{tripId}/caja": {
+      "get": {
+        "summary": "Caja de la gira con línea de efectivo",
+        "parameters": [
+          {
+            "name": "tripId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "period incluye cashInflows/cashOutflows (efectivo) separados de inflows/outflows (banco); closing incluye ambos.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "period": {
+                      "$ref": "#/components/schemas/CashPeriod"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Solo administrador de pagos"
+          }
+        }
+      }
+    },
+    "/pagos/tesoreria/caja": {
+      "get": {
+        "summary": "Caja consolidada; cashInflows/cashOutflows por gira y total, incluidos en net",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Totales y trips[] con cashInflows y cashOutflows."
+          },
+          "403": {
+            "description": "Solo administrador de pagos"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -518,10 +769,11 @@
         "type": "string",
         "enum": [
           "INDIVIDUAL",
-          "GROUP"
+          "GROUP",
+          "MANUAL"
         ],
         "default": "INDIVIDUAL",
-        "description": "La ausencia del campo en contratos históricos equivale a INDIVIDUAL."
+        "description": "La ausencia del campo en contratos históricos equivale a INDIVIDUAL. MANUAL: pago exclusivamente en efectivo registrado por personal en el Hub; no usa Khipu ni portal público y no tiene código de acceso de gira."
       },
       "GroupLookupRequest": {
         "type": "object",
@@ -614,6 +866,189 @@
                 "type": "object"
               }
             }
+          }
+        }
+      },
+      "AccountOperationRequest": {
+        "type": "object",
+        "required": [
+          "commandId",
+          "version",
+          "operation",
+          "reason"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "commandId": {
+            "type": "string",
+            "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "operation": {
+            "type": "string",
+            "enum": [
+              "ALLOCATE_UNAPPLIED",
+              "DISCOUNT",
+              "APPROVE_WITHDRAWAL_REFUND",
+              "APPROVE_UNAPPLIED_REFUND",
+              "RESOLVE_REFUNDED_REVIEW",
+              "MANUAL_INSTALLMENT",
+              "RECORD_DEPOSIT",
+              "CONFIRM_REFUND",
+              "RECORD_CASH_INSTALLMENT",
+              "RECORD_CASH_DEPOSIT",
+              "VOID_CASH_PAYMENT"
+            ],
+            "description": "RECORD_CASH_INSTALLMENT, RECORD_CASH_DEPOSIT y VOID_CASH_PAYMENT solo son válidas en cuentas MANUAL (otras: 409). MANUAL_INSTALLMENT y RECORD_DEPOSIT se rechazan con 409 en cuentas MANUAL."
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 5,
+            "maxLength": 500
+          },
+          "amount": {
+            "type": "integer",
+            "description": "RECORD_CASH_INSTALLMENT exige 0 (lo define el sistema); RECORD_CASH_DEPOSIT exige >0 y <= abono pendiente."
+          },
+          "basisPoints": {
+            "type": "integer"
+          },
+          "installmentIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "reference": {
+            "type": "string",
+            "minLength": 5,
+            "maxLength": 150,
+            "description": "Efectivo: N.º de recibo físico opcional; si falta, el sistema genera uno interno. Se registra como cash:<reference>."
+          },
+          "effectiveDate": {
+            "type": "string",
+            "format": "date",
+            "description": "No futura, calendario America/Santiago."
+          },
+          "email": {
+            "type": "string",
+            "format": "email",
+            "description": "Solo operaciones bancarias."
+          },
+          "emails": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 5,
+            "items": {
+              "type": "string",
+              "format": "email"
+            },
+            "description": "Obligatorio en RECORD_CASH_*: correos válidos, sin duplicados, normalizados a minúsculas. El primero es el destinatario del comprobante original."
+          },
+          "receiptId": {
+            "type": "string",
+            "description": "Solo VOID_CASH_PAYMENT: ID del comprobante del pago a anular."
+          }
+        }
+      },
+      "ReceiptSummary": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"
+          },
+          "amount": {
+            "type": "integer"
+          },
+          "effectiveDate": {
+            "type": "string",
+            "format": "date"
+          },
+          "review": {
+            "type": "boolean"
+          },
+          "voided": {
+            "type": "boolean"
+          },
+          "voidedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "paymentMethod": {
+            "type": "string",
+            "enum": [
+              "CASH"
+            ],
+            "description": "Solo presente en pagos en efectivo."
+          },
+          "recipients": {
+            "type": "array",
+            "description": "Solo pagos en efectivo.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "deliveryId": {
+                  "type": "string"
+                },
+                "email": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "CashPeriod": {
+        "type": "object",
+        "properties": {
+          "opening": {
+            "type": "integer"
+          },
+          "inflows": {
+            "type": "integer",
+            "description": "Solo banco."
+          },
+          "outflows": {
+            "type": "integer",
+            "description": "Solo banco."
+          },
+          "cashInflows": {
+            "type": "integer",
+            "description": "Línea de efectivo: ingresos."
+          },
+          "cashOutflows": {
+            "type": "integer",
+            "description": "Línea de efectivo: reversas por anulación."
+          },
+          "closing": {
+            "type": "integer",
+            "description": "opening + inflows - outflows + cashInflows - cashOutflows"
+          }
+        }
+      },
+      "TaxDocumentRequestCashFields": {
+        "type": "object",
+        "description": "Campos adicionales de solicitudes tributarias.",
+        "properties": {
+          "paymentMethod": {
+            "type": "string",
+            "enum": [
+              "CASH"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "description": "Los pagos en efectivo nacen PENDING_MANUAL_ISSUE (listados en pendientes, emitibles con la acción emision o registrables con emision-manual) y pasan a CANCELLED si el pago se anula antes de emitir la boleta."
+          },
+          "cancelledReason": {
+            "type": "string"
           }
         }
       }

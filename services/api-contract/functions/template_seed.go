@@ -42,7 +42,7 @@ func migrationTemplateContent(mode domain.PaymentMode) domain.Content {
 				CancellationNoticeDays:         4743,
 				ComplaintDeadlineDays:          4744,
 			},
-			BankAccount: domain.BankAccount{HolderDNI: "33333333-3"},
+			BankAccount: domain.BankAccount{HolderDNI: "33333333-3", Email: "zzcomprobantes@zz.test"},
 		},
 	}
 }
@@ -56,7 +56,9 @@ func seedTemplate(mode domain.PaymentMode) ([]domain.TemplateClause, string) {
 		text := seedTemplateText(item.text, content)
 		if item.number == 17 {
 			text = strings.Replace(text, " El viaje debe estar pagado", " {{payments.discountNotice}} El viaje debe estar pagado", 1)
-			text += " {{payments.portalNotice}}"
+			if mode != domain.PaymentModeManual {
+				text += " {{payments.portalNotice}}"
+			}
 		}
 		clauses = append(clauses, domain.TemplateClause{ID: fmt.Sprintf("clause-%02d", item.number), Order: item.number, Title: item.title, Content: text})
 	}

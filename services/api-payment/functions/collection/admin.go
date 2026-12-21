@@ -91,8 +91,11 @@ func (a AdminApp) HandleSetup(ctx context.Context, req events.APIGatewayV2HTTPRe
 	if err = a.Accounts.PreparePlan(ctx, startup, actor); err != nil {
 		return domainFailure(req, err)
 	}
-	if _, err = a.ensureTripAccess(ctx, view.ContractID, view.TripCode); err != nil {
-		return domainFailure(req, err)
+	if view.PaymentMode != collection.PaymentModeManual {
+		// Las cuentas MANUAL no tienen código de acceso de gira ni portal público.
+		if _, err = a.ensureTripAccess(ctx, view.ContractID, view.TripCode); err != nil {
+			return domainFailure(req, err)
+		}
 	}
 	return lambdautil.SuccessResponseWithHeaders(200, map[string]any{"tripId": view.ContractID, "status": "ACTIVE", "participantCount": len(view.Members), "freeCount": view.FreeCount}, map[string]string{"cache-control": "no-store"})
 }
@@ -143,6 +146,12 @@ func adminFailure(req events.APIGatewayV2HTTPRequest, status int, reason string)
 		message = "Revise los liberados, las condiciones y las fechas de vencimiento del contrato."
 	} else if reason == "CAF_RANGE_CONFLICT" {
 		message = "El CAF vigente aún tiene folios disponibles o el nuevo rango no continúa al emisor configurado. Consuma el rango activo antes de cargar el siguiente CAF."
+	}
+	switch reason {
+	case "CASH_VOID_TAX_DOCUMENT_ISSUED":
+		message = "No es posible anular el pago en efectivo: la boleta asociada ya fue emitida o registrada."
+	case "CASH_PAYMENT_ALREADY_VOIDED":
+		message = "El pago en efectivo ya fue anulado."
 	}
 	response, err := lambdautil.ErrorResponse(req, apperr.New(code, message))
 	if response.Headers == nil {

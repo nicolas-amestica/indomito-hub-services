@@ -43,7 +43,7 @@ func (s Service) PassengerAccount(ctx context.Context, req events.APIGatewayV2HT
 	if err != nil {
 		return domain.Account{}, err
 	}
-	if a.TripID != tripID {
+	if a.TripID != tripID || a.EffectivePaymentMode() == domain.PaymentModeManual {
 		return domain.Account{}, ErrNotFound
 	}
 	return a, nil
