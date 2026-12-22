@@ -342,13 +342,21 @@ func (d *DynamoDB) receiptRows(attempt domain.Reservation, receipt domain.Receip
 	contact := key("CONTACT#"+string(receipt.ID), "DECLARED")
 	contact["channel"] = stringValue(receipt.ContactChannel)
 	contact["value"] = stringValue(receipt.ContactValue)
-	outbox := key("OUTBOX#PRIVACY", string(receipt.EventID))
+	outbox := key(privacyOutboxPK, string(receipt.EventID))
 	outbox["event"] = stringValue(string(event))
+	if !validRequestAuditEvent(outbox, receipt.ID, 1, receipt.EventID) {
+		return nil, privacy.Invalid
+	}
 
 	return []types.TransactWriteItem{d.put(request), d.put(contact), d.put(outbox)}, nil
 }
 
 func (d *DynamoDB) commit(ctx context.Context, attempt domain.Reservation, requestRef, ref privacy.Ref, rows []types.TransactWriteItem) error {
+	outbox := rows[2].Put.Item
+	eventID := privacy.Ref(text(outbox, "SK"))
+	if !validRequestAuditEvent(outbox, requestRef, 1, eventID) {
+		return privacy.Unavailable
+	}
 	condition := "#status = :pending AND #version = :previous AND fence = :fence AND fingerprint = :fingerprint AND firstSeen = :firstSeen"
 	values := item{
 		":pending": stringValue("PENDING"), ":committed": stringValue("COMMITTED"),
@@ -385,6 +393,7 @@ func (d *DynamoDB) commit(ctx context.Context, attempt domain.Reservation, reque
 			TableName: d.table, Key: key(pendingIntakePK, string(ref)),
 		}})
 	}
+	writes = append(writes, d.put(requestAuditRow(requestRef, 1, eventID)))
 	_, err := d.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
 		ClientRequestToken: aws.String(string(attempt.Fence)),
 		TransactItems:      writes,
