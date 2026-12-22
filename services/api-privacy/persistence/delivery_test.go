@@ -150,15 +150,33 @@ func newDeliveryFixture(t *testing.T, mode string, neutral bool, parts int) deli
 	} {
 		f.rows[deliveryRowIndex(row)] = row
 	}
-	f.decisionRow = deliveryRow(t, deliveryDecisionKey(f.pk), privateDeliveryDecision{
+	decision := privateDeliveryDecision{
 		RequestID: id, Decision: response.Decision, ResponseVersion: response.ResponseVersion,
 		Version: response.DecisionVersion, Mode: mode, Plan: response.Plan, Recipient: recipient, Channel: response.Channel,
-	})
+	}
+	sources := []item{key(f.pk, "DELIVERY_RESPONSE")}
+	if neutral {
+		sources = append(sources, key(f.pk, "DELIVERY_ACTIVE"))
+	}
+	sources = append(sources, key(text(f.authority, "PK"), text(f.authority, "SK")))
+	reader := deliveryGuardReader{}
+	store := DynamoDB{table: aws.String("test")}
+	for _, source := range sources {
+		reader.guards = append(reader.guards, store.transitionGuard(source, "payload", f.rows[deliveryRowIndex(source)]["payload"]))
+	}
+	decision.Evidence = &deliveryDecisionEvidence{Source: reader.decisionSource(), Token: ref()}
+	f.decisionRow = deliveryRow(t, deliveryDecisionKey(f.pk), decision)
+	for _, phase := range []string{"DECISION", "BINDING"} {
+		proof := deliveryConfirmation{Digest: decision.digest(), From: f.current.UpdatedAt, Through: f.current.UpdatedAt}
+		row := deliveryRow(t, decision.confirmationKey(f.pk, phase), proof)
+		f.rows[deliveryRowIndex(row)] = row
+	}
 	f.rows[deliveryRowIndex(f.decisionRow)] = f.decisionRow
 	f.caseBinding = item{"decisionVersion": number(response.DecisionVersion),
 		"decisionResponseVersion": number(response.ResponseVersion),
 		"decisionDeliveryMode":    stringValue(response.Mode), "decisionDeliveryPlan": stringValue(string(response.Plan)),
-		"decisionDeliveryRecipient": stringValue(string(response.Recipient)), "decisionDeliveryChannel": stringValue(string(response.Channel))}
+		"decisionDeliveryRecipient": stringValue(string(response.Recipient)), "decisionDeliveryChannel": stringValue(string(response.Channel)),
+		"decisionBindingToken": stringValue(string(decision.Evidence.Token))}
 	return f
 }
 
@@ -383,7 +401,7 @@ func TestDeliveryDecisionBindingVersions(t *testing.T) {
 		allowed bool
 	}{
 		{name: "exact retry", allowed: true},
-		{name: "same binding with newer decision", changes: []func(*privateDeliveryDecision){advance}, allowed: true},
+		{name: "same binding with newer decision", changes: []func(*privateDeliveryDecision){advance}},
 		{name: "stale decision", changes: []func(*privateDeliveryDecision){func(p *privateDeliveryDecision) { p.Version-- }}},
 		{name: "recipient", changes: []func(*privateDeliveryDecision){advance, recipient}},
 		{name: "channel", changes: []func(*privateDeliveryDecision){advance, channel}},
@@ -405,90 +423,60 @@ func TestDeliveryDecisionBindingVersions(t *testing.T) {
 	}
 	legacy := maps.Clone(f.caseBinding)
 	delete(legacy, "decisionResponseVersion")
-	changed := decision
-	advance(&changed)
-	recipient(&changed)
-	if !decision.canBind(legacy) || changed.canBind(legacy) {
-		t.Fatal("legacy binding must be preserved when adding the response version")
+	if decision.canBind(legacy) {
+		t.Fatal("a binding without a response version cannot be replayed")
 	}
 }
 
-func TestConsumePrivateResolutionTransaction(t *testing.T) {
-	f := newDeliveryFixture(t, "SINGLE", false, 1)
-	primary := key(f.pk, "CASE")
-	row := maps.Clone(primary)
-	row["state"], row["version"] = stringValue(string(f.current.State)), number(f.current.Version)
-	row["decision"], row["right"] = stringValue(string(f.current.Decision)), stringValue(string(f.current.Right))
-	source := f.decisionRow
-	var writeError error
-	calls := 0
-	store, err := NewDynamoDB(testClient{
-		get: func(in *dynamodb.GetItemInput) (*dynamodb.GetItemOutput, error) {
-			if !aws.ToBool(in.ConsistentRead) {
-				t.Fatal("decision requires consistent reads")
+func TestPrivateResolutionRequiresEvidenceAndBindingToken(t *testing.T) {
+	for _, missing := range []string{"evidence", "decision token", "binding token"} {
+		t.Run(missing, func(t *testing.T) {
+			ctx := context.Background()
+			f := newDeliveryFixture(t, "SINGLE", false, 1)
+			row := producerCase(f)
+			maps.Copy(row, f.caseBinding)
+			f.rows[deliveryRowIndex(row)] = row
+			var decision privateDeliveryDecision
+			decodeDeliveryFixture(t, f.decisionRow, &decision)
+			switch missing {
+			case "evidence":
+				decision.Evidence = nil
+				delete(row, "decisionBindingToken")
+			case "decision token":
+				decision.Evidence.Token = ""
+			case "binding token":
+				delete(row, "decisionBindingToken")
 			}
-			switch text(in.Key, "SK") {
-			case "CASE":
-				return &dynamodb.GetItemOutput{Item: row}, nil
-			case "PRIVATE_DELIVERY_DECISION":
-				return &dynamodb.GetItemOutput{Item: source}, nil
-			default:
-				t.Fatal("writer read outside CASE and the private decision")
-				return nil, nil
+			f.rows[deliveryRowIndex(f.decisionRow)] = deliveryRow(t, f.decisionRow, decision)
+			store, err := NewDynamoDBWithTransitionTime(testClient{
+				get: func(in *dynamodb.GetItemInput) (*dynamodb.GetItemOutput, error) {
+					return &dynamodb.GetItemOutput{Item: f.rows[deliveryRowIndex(in.Key)]}, nil
+				},
+				write: func(*dynamodb.TransactWriteItemsInput) (*dynamodb.TransactWriteItemsOutput, error) {
+					t.Fatal("unconfirmed resolution attempted a write")
+					return nil, nil
+				},
+			}, "test", func(context.Context) (time.Time, time.Time, error) { return f.now, f.now, nil })
+			if err != nil {
+				t.Fatal(err)
 			}
-		},
-		write: func(in *dynamodb.TransactWriteItemsInput) (*dynamodb.TransactWriteItemsOutput, error) {
-			calls++
-			if len(in.TransactItems) != 2 {
-				t.Fatal("expected one source check and one conditional CASE update")
+			if err := store.ConsumePrivateResolution(ctx, f.current.ID, f.current.Version, decision.Version); err != privacy.Conflict {
+				t.Fatalf("consumer accepted a resolution missing %s: %v", missing, err)
 			}
-			sourceGuard, update := in.TransactItems[0].ConditionCheck, in.TransactItems[1].Update
-			if sourceGuard == nil || update == nil || !reflect.DeepEqual(sourceGuard.Key, deliveryDecisionKey(f.pk)) ||
-				!reflect.DeepEqual(sourceGuard.ExpressionAttributeValues[":read"], source["payload"]) ||
-				!reflect.DeepEqual(update.Key, primary) || aws.ToString(update.ConditionExpression) == "" {
-				t.Fatal("transaction must fence both snapshots on distinct items")
+			if err := store.ProducePrivateDeliveryDecision(ctx, f.current.ID, f.current.Version, decision.Version); err != privacy.Conflict {
+				t.Fatalf("producer replay accepted a resolution missing %s: %v", missing, err)
 			}
-			for _, alias := range []string{"dv", "rv", "mode", "plan", "recipient", "channel"} {
-				field := update.ExpressionAttributeNames["#"+alias]
-				if !reflect.DeepEqual(update.ExpressionAttributeValues[":"+alias], f.caseBinding[field]) || f.caseBinding[field] == nil {
-					t.Fatalf("missing private decision value for %s", alias)
+			coverage := coverageRevision{Revision: 10, ManifestVersion: 7, ResponseVersion: f.current.Version}
+			if _, err := store.closeDeliveryConditions(ctx, f.pk, f.current, row, coverage); err != privacy.Conflict {
+				t.Fatalf("CLOSE accepted a resolution missing %s: %v", missing, err)
+			}
+			if missing != "binding token" {
+				f.rows[deliveryRowIndex(row)] = producerCase(f)
+				if err := store.ConsumePrivateResolution(ctx, f.current.ID, f.current.Version, decision.Version); err != privacy.Conflict {
+					t.Fatalf("consumer accepted an unbound decision missing %s: %v", missing, err)
 				}
 			}
-			return &dynamodb.TransactWriteItemsOutput{}, writeError
-		},
-	}, "test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	bind := func() error {
-		return store.ConsumePrivateResolution(context.Background(), f.current.ID, f.current.Version, 3)
-	}
-	if err := store.ConsumePrivateResolution(context.Background(), f.current.ID, f.current.Version, 2); err != privacy.Conflict || calls != 0 {
-		t.Fatalf("stale notice should block the transaction, got %d and %v", calls, err)
-	}
-	if err := bind(); err != nil || calls != 1 {
-		t.Fatalf("expected a single transaction, got %d and %v", calls, err)
-	}
-	maps.Copy(row, f.caseBinding)
-	writeError = &types.TransactionCanceledException{CancellationReasons: []types.CancellationReason{{Code: aws.String("ConditionalCheckFailed")}}}
-	if err := bind(); err != privacy.Conflict || calls != 2 {
-		t.Fatalf("expected CAS conflict, got %d and %v", calls, err)
-	}
-	writeError = nil
-	if err := bind(); err != nil || calls != 3 {
-		t.Fatalf("expected an exact replay to succeed, got %d and %v", calls, err)
-	}
-	var changed privateDeliveryDecision
-	decodeDeliveryFixture(t, f.decisionRow, &changed)
-	changed.Recipient = privacy.NewCorrelation().ID()
-	changed.Version++
-	source = deliveryRow(t, f.decisionRow, changed)
-	if err := store.ConsumePrivateResolution(context.Background(), f.current.ID, f.current.Version, changed.Version); err != privacy.Conflict || calls != 3 {
-		t.Fatalf("substituted recipient should block the transaction, got %d and %v", calls, err)
-	}
-	source = nil
-	if err := bind(); err != privacy.Conflict || calls != 3 {
-		t.Fatalf("missing source should block the transaction, got %d and %v", calls, err)
+		})
 	}
 }
 
@@ -580,11 +568,13 @@ func TestDynamoDBLocalCloseDelivery(t *testing.T) {
 			permission := transitionPermissionKey(current.AssignedTo, domain.Close)
 			permission["version"] = number(1)
 			put(permission)
+			var decision privateDeliveryDecision
+			decodeDeliveryFixture(t, f.decisionRow, &decision)
+			bindingProof := deliveryRowIndex(decision.confirmationKey(f.pk, "BINDING"))
+			delete(f.rows, bindingProof)
 			for _, private := range f.rows {
 				put(private)
 			}
-			var decision privateDeliveryDecision
-			decodeDeliveryFixture(t, f.decisionRow, &decision)
 			bind := func(store *DynamoDB) error {
 				return store.ConsumePrivateResolution(ctx, current.ID, current.Version, decision.Version)
 			}
@@ -681,16 +671,22 @@ func TestDynamoDBLocalCloseDelivery(t *testing.T) {
 			assertWriterRace(changedCase, row)
 			// Confirm the real writer persists only the binding and allows exact retries.
 			maps.Copy(row, f.caseBinding)
+			if mode == "SINGLE" {
+				runCommand(t, endpoint, notification(current.Version, decision.Version), 4, "resolution unavailable\n")
+				if !reflect.DeepEqual(get(caseKey), unbound) {
+					t.Fatal("executable without a trusted time source changed CASE")
+				}
+			}
 			for range 2 {
-				if mode == "SINGLE" {
-					runCommand(t, endpoint, notification(current.Version, decision.Version), 0, "")
-				} else if err := bind(store); err != nil {
+				if err := bind(store); err != nil {
 					t.Fatal(err)
 				}
 				if !reflect.DeepEqual(get(caseKey), row) {
 					t.Fatal("binding or retry changed unexpected CASE fields")
 				}
 			}
+
+			f.rows[bindingProof] = get(decision.confirmationKey(f.pk, "BINDING"))
 
 			const manifestVersion = 7
 			inventory := domain.ApprovedInventory{RequestID: current.ID, Right: current.Right, Version: 1}

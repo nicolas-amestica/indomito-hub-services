@@ -77,7 +77,7 @@ func readNotification(input io.Reader) (notification, error) {
 func run(ctx context.Context, input io.Reader, stderr io.Writer, getenv func(string) string) int {
 	event, err := readNotification(input)
 	if err == nil {
-		err = consume(ctx, event, getenv("DYNAMODB_LOCAL_ENDPOINT"), getenv("PRIVACY_TABLE"))
+		err = consume(ctx, event, getenv("DYNAMODB_LOCAL_ENDPOINT"), getenv("PRIVACY_TABLE"), getenv("PRIVACY_TRANSITION_TIME_ENDPOINT"))
 	}
 	switch err {
 	case nil:
@@ -94,12 +94,21 @@ func run(ctx context.Context, input io.Reader, stderr io.Writer, getenv func(str
 	}
 }
 
-func consume(ctx context.Context, event notification, endpoint, table string) error {
+func consume(ctx context.Context, event notification, endpoint, table, timeEndpoint string) error {
 	client, err := dynamolocal.NewClient(endpoint)
 	if err != nil {
 		return privacy.Unavailable
 	}
-	store, err := persistence.NewDynamoDB(client, table)
+	var store *persistence.DynamoDB
+	if timeEndpoint == "" {
+		store, err = persistence.NewDynamoDB(client, table)
+	} else {
+		source, sourceErr := persistence.NewHTTPTransitionTimeSource(timeEndpoint, nil)
+		if sourceErr != nil {
+			return privacy.Unavailable
+		}
+		store, err = persistence.NewDynamoDBWithTransitionTime(client, table, source)
+	}
 	if err != nil {
 		return privacy.Unavailable
 	}

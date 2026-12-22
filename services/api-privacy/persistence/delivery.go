@@ -228,15 +228,19 @@ func (r *deliveryGuardReader) read(ctx context.Context, primary item, target any
 	case *activeExportManifest, *deliveryCertification:
 		limit = maxExportListPayload
 	}
-	if payload == "" || len(payload) > limit || json.Unmarshal([]byte(payload), target) != nil {
-		return privacy.Conflict
-	}
-	canonical, err := json.Marshal(target)
-	if err != nil || string(canonical) != payload {
+	if !decodeDeliveryPayload(payload, limit, target) {
 		return privacy.Conflict
 	}
 	r.guards = append(r.guards, r.store.transitionGuard(primary, "payload", row["payload"]))
 	return nil
+}
+
+func decodeDeliveryPayload(payload string, limit int, target any) bool {
+	if payload == "" || len(payload) > limit || json.Unmarshal([]byte(payload), target) != nil {
+		return false
+	}
+	canonical, err := json.Marshal(target)
+	return err == nil && string(canonical) == payload
 }
 
 func (r *deliveryGuardReader) authority(ctx context.Context, pk string, delivery privateDelivery, identity deliveryIdentity) (time.Time, time.Time, error) {
@@ -276,7 +280,7 @@ func (r *deliveryGuardReader) authority(ctx context.Context, pk string, delivery
 // (including the decision binding), operator, coverage and output controls. The
 // returned time window must be checked at the commit authorization boundary
 // using a fresh trusted sample. These reads alone cannot authorize a write.
-// At most 65 service rows plus ten other delivery rows are guarded. Only the
+// At most 65 service rows plus twelve other delivery rows are guarded. Only the
 // manifest and certification may reach 96 KiB. The other rows are capped at
 // 12 KiB, leaving room for coverage and terminal actions within DynamoDB's
 // 100-action and 4 MiB limits. Object bytes never enter this transaction.
@@ -286,9 +290,10 @@ func (d *DynamoDB) closeDeliveryConditions(ctx context.Context, pk string, curre
 	if err := reader.read(ctx, deliveryDecisionKey(pk), &decision); err != nil {
 		return eligibleDelivery{}, err
 	}
-	if !decision.validFor(current) || !decision.matchesCase(caseRow) {
+	if !decision.validFor(current) || !decision.matchesConfirmedBinding(caseRow) {
 		return eligibleDelivery{}, privacy.Conflict
 	}
+	sourceStart := len(reader.guards)
 	var response deliveryResponse
 	if err := reader.read(ctx, key(pk, "DELIVERY_RESPONSE"), &response); err != nil {
 		return eligibleDelivery{}, err
@@ -300,6 +305,7 @@ func (d *DynamoDB) closeDeliveryConditions(ctx context.Context, pk string, curre
 	if err := reader.read(ctx, key(pk, "DELIVERY_ACTIVE"), &active); err != nil {
 		return eligibleDelivery{}, err
 	}
+	sourceEnd := len(reader.guards)
 	identity := active.deliveryIdentity
 	if active.Status != "USABLE" || identity.RequestID != current.ID || identity.Recipient != response.Recipient ||
 		identity.ResponseVersion != response.ResponseVersion || identity.Generation == 0 || !validOpaqueRef(identity.DeliveryID) {
@@ -364,6 +370,23 @@ func (d *DynamoDB) closeDeliveryConditions(ctx context.Context, pk string, curre
 	if err != nil {
 		return eligibleDelivery{}, err
 	}
+	if decision.Decision != domain.Unverified {
+		sourceEnd-- // Active delivery is part of the source only for neutral notices.
+	}
+	sources := deliveryGuardReader{guards: slices.Clone(reader.guards[sourceStart:sourceEnd])}
+	sources.guards = append(sources.guards, reader.guards[len(reader.guards)-1])
+	if decision.Evidence.Source != sources.decisionSource() {
+		return eligibleDelivery{}, privacy.Conflict
+	}
+	proof, err := reader.confirmation(ctx, pk, "DECISION", decision, current.UpdatedAt, from, until)
+	if err != nil {
+		return eligibleDelivery{}, err
+	}
+	binding, err := reader.confirmation(ctx, pk, "BINDING", decision, proof.Through, from, until)
+	if err != nil {
+		return eligibleDelivery{}, err
+	}
+	confirmedThrough := binding.Through
 	if from.IsZero() || authorization.AuthenticatedAt.Before(from) || !ack.AcknowledgedAt.Before(until) {
 		return eligibleDelivery{}, privacy.Conflict
 	}
@@ -388,7 +411,7 @@ func (d *DynamoDB) closeDeliveryConditions(ctx context.Context, pk string, curre
 	if _, err := sample.validUntil(until, privacy.Conflict); err != nil {
 		return eligibleDelivery{}, err
 	}
-	if sample.earliest.Before(ack.AcknowledgedAt) {
+	if sample.earliest.Before(ack.AcknowledgedAt) || sample.earliest.Before(confirmedThrough) {
 		return eligibleDelivery{}, privacy.Conflict
 	}
 	return eligibleDelivery{guards: reader.guards, acknowledgedAt: ack.AcknowledgedAt, expiresAt: until}, nil
