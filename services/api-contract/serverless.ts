@@ -23,11 +23,14 @@ const templateQueryPolicy = tablePolicy("Query");
 // TransactWriteItems no se autoriza por sí misma: IAM evalúa las operaciones internas de cada transacción.
 const templateTransactPolicy = tablePolicy("PutItem", "UpdateItem", "DeleteItem", "ConditionCheckItem");
 
-// La integración financiera se habilita primero en DEV; no modifica el flujo PRD.
-const paymentPolicies = STAGE === "dev" ? [
+// La integración financiera aplica a todos los stages (dev y prd): la aprobación del contrato
+// reserva el código de la gira y deja el marcador que consume api-payment. Requiere que existan
+// en SSM `/indomito/{stage}/payments/portal-url` y `/payments/lookup-secret` antes de desplegar;
+// si faltan, la aprobación de contratos INDIVIDUAL y GROUP responde 503 (no se aprueba sin portal).
+const paymentPolicies = [
   { Effect: "Allow" as const, Action: ["dynamodb:PutItem"], Resource: `\${cf:${DDB_STACK}.PagosTableArn}` },
   ...["portal-url", "lookup-secret"].map((name) => ssmReadPolicy({ "Fn::Sub": `arn:\${AWS::Partition}:ssm:${REGION}:\${AWS::AccountId}:parameter/indomito/${STAGE}/payments/${name}` })),
-] : [];
+];
 const CATALOGS_TABLE_ARN = `\${cf:${DDB_STACK}.CatalogosTableArn}`;
 const CATALOGS_TABLE_NAME = `\${cf:${DDB_STACK}.CatalogosTableName}`;
 const S3_STACK = `indomito-hub-infra-s3-${STAGE}`;
@@ -177,6 +180,6 @@ module.exports = buildGoServiceServerless(ApiServices.Contract, endpoints, {
     PROGRAMS_TABLE_NAME: TABLE_NAME,
     CATALOGS_TABLE_NAME,
     DOCUMENTS_BUCKET_NAME,
-    ...(STAGE === "dev" ? { PAYMENTS_TABLE_NAME: `\${cf:${DDB_STACK}.PagosTableName}` } : {}),
+    PAYMENTS_TABLE_NAME: `\${cf:${DDB_STACK}.PagosTableName}`,
   },
 });
