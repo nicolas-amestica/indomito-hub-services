@@ -97,7 +97,8 @@ const endpoints: GoHttpEndpoint[] = [
     memorySize: 512,
     timeout: 20,
     description: "Genera el PDF del contrato en memoria",
-    policies: [],
+    // Lee la revisión de plantilla y su cabeza (GetItem) para componer el PDF; no escribe nada.
+    policies: [templateReadPolicy],
   },
   {
     name: "fn-obtener-pdf-contrato-v1",
