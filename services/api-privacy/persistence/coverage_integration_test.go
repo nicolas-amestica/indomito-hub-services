@@ -95,7 +95,7 @@ func TestDynamoDBLocalCloseCoverage(t *testing.T) {
 	current := decodeCase(id, original)
 	assertPending := func() {
 		t.Helper()
-		if guards, err := store.closeCoverageConditions(ctx, pk, current); err != privacy.Conflict || len(guards) != 0 {
+		if guards, _, err := store.closeCoverageConditions(ctx, pk, current); err != privacy.Conflict || len(guards) != 0 {
 			t.Fatalf("expected pending coverage, got %d guards and %v", len(guards), err)
 		}
 	}
@@ -294,7 +294,7 @@ func TestDynamoDBLocalCloseCoverage(t *testing.T) {
 	put(broken)
 	assertPending()
 	put(fragment)
-	guards, err := restarted.closeCoverageConditions(ctx, pk, current)
+	guards, _, err := restarted.closeCoverageConditions(ctx, pk, current)
 	fragments := int((unsigned(head, "size") + coverageFragmentSize - 1) / coverageFragmentSize)
 	if err != nil || len(guards) != 2+fragments {
 		t.Fatalf("expected complete coverage guards: %d %v", len(guards), err)

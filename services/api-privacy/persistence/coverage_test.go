@@ -26,6 +26,7 @@ func TestCloseHTTPContract(t *testing.T) {
 	caseRow["state"], caseRow["version"] = stringValue(string(privacy.Responded)), number(5)
 	caseRow["right"], caseRow["assignedTo"] = stringValue(string(privacy.Access)), stringValue(string(actor))
 	var manifestRow item
+	var failPrivateRead bool
 	client := testClient{
 		get: func(input *dynamodb.GetItemInput) (*dynamodb.GetItemOutput, error) {
 			var row item
@@ -35,6 +36,9 @@ func TestCloseHTTPContract(t *testing.T) {
 					row = caseRow
 				}
 				if text(input.Key, "SK") == "COVERAGE_MANIFEST" {
+					if failPrivateRead {
+						return nil, errors.New("private-marker")
+					}
 					row = manifestRow
 				}
 			case "OPERATOR#" + string(actor), "OPERATOR#" + string(outsider):
@@ -106,6 +110,14 @@ func TestCloseHTTPContract(t *testing.T) {
 			t.Fatalf("invalid HTTP error envelope: %s", got.Body.String())
 		}
 	}
+
+	failPrivateRead = true
+	if got := executeClose(command, actor, id); got.Code != 503 ||
+		strings.Contains(got.Body.String(), "private-marker") ||
+		!strings.Contains(got.Body.String(), `"details":{}`) {
+		t.Fatalf("expected a generic HTTP 503 for a private read failure, got %d", got.Code)
+	}
+	failPrivateRead = false
 
 	manifestRow = coverageHead(pk)
 	manifestRow["digest"] = stringValue("partial-private-marker")
