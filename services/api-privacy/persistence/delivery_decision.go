@@ -2,7 +2,11 @@ package persistence
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
+	"maps"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
@@ -18,6 +22,12 @@ type privateDeliveryDecision struct {
 	Decision                            domain.Decision
 	ResponseVersion, Version            uint64
 	Mode                                string
+	Evidence                            *deliveryDecisionEvidence `json:",omitempty"`
+}
+
+type deliveryDecisionEvidence struct {
+	Source [sha256.Size]byte
+	Token  privacy.Ref
 }
 
 func deliveryDecisionKey(pk string) item { return key(pk, "PRIVATE_DELIVERY_DECISION") }
@@ -39,6 +49,14 @@ func (p privateDeliveryDecision) validFor(current domain.RequestSnapshot) bool {
 	return false
 }
 
+func (p privateDeliveryDecision) hasEvidence() bool {
+	return p.Evidence != nil && validOpaqueRef(p.Evidence.Token)
+}
+
+func (p privateDeliveryDecision) matchesConfirmedBinding(row item) bool {
+	return p.hasEvidence() && text(row, "decisionBindingToken") == string(p.Evidence.Token) && p.matchesCase(row)
+}
+
 func (p privateDeliveryDecision) matchesCase(row item) bool {
 	return unsigned(row, "decisionVersion") == p.Version &&
 		unsigned(row, "decisionResponseVersion") == p.ResponseVersion && p.matchesBinding(row)
@@ -55,7 +73,7 @@ func (p privateDeliveryDecision) canBind(row item) bool {
 	prior := unsigned(row, "decisionVersion")
 	boundResponse := unsigned(row, "decisionResponseVersion")
 	if prior == 0 {
-		for _, field := range []string{"decisionVersion", "decisionResponseVersion", "decisionDeliveryMode", "decisionDeliveryPlan", "decisionDeliveryRecipient", "decisionDeliveryChannel"} {
+		for _, field := range []string{"decisionVersion", "decisionResponseVersion", "decisionDeliveryMode", "decisionDeliveryPlan", "decisionDeliveryRecipient", "decisionDeliveryChannel", "decisionBindingToken"} {
 			if _, exists := row[field]; exists {
 				return false
 			}
@@ -63,14 +81,10 @@ func (p privateDeliveryDecision) canBind(row item) bool {
 		return true
 	}
 	if boundResponse == 0 {
-		if _, exists := row["decisionResponseVersion"]; exists {
-			return false
-		}
-		// A legacy binding has no response marker. Preserve its destination
-		// and plan when stamping it with the current response version.
+		return false
 	}
-	if boundResponse == 0 || boundResponse == p.ResponseVersion {
-		return p.Version >= prior && p.matchesBinding(row)
+	if boundResponse == p.ResponseVersion {
+		return p.Version == prior && p.matchesBinding(row)
 	}
 	return boundResponse < p.ResponseVersion && p.Version > prior
 }
@@ -101,9 +115,52 @@ func (d *DynamoDB) bindDeliveryDecision(ctx context.Context, id privacy.Ref, res
 	if err := reader.read(ctx, deliveryDecisionKey(pk), &decision); err != nil {
 		return err
 	}
-	if !decision.validFor(decodeCase(id, row)) || decision.ResponseVersion != responseVersion ||
+	current := decodeCase(id, row)
+	if !decision.hasEvidence() || !decision.validFor(current) || decision.ResponseVersion != responseVersion ||
 		decision.Version != decisionVersion || !decision.canBind(row) {
 		return privacy.Conflict
+	}
+	sources := deliveryGuardReader{store: d}
+	var response deliveryResponse
+	if err := sources.read(ctx, key(pk, "DELIVERY_RESPONSE"), &response); err != nil {
+		return err
+	}
+	if !response.matches(current, decision) {
+		return privacy.Conflict
+	}
+	from, until, err := sources.decisionAuthority(ctx, pk, response)
+	if err != nil {
+		return err
+	}
+	if decision.Evidence.Source != sources.decisionSource() {
+		return privacy.Conflict
+	}
+	reader.guards = append(reader.guards, sources.guards...)
+	proof, err := reader.confirmation(ctx, pk, "DECISION", decision, current.UpdatedAt, from, until)
+	if err != nil {
+		return err
+	}
+	before, _, err := d.deliveryDecisionTime(ctx, current.UpdatedAt, from, until)
+	if err != nil {
+		return err
+	}
+	if before.earliest.Before(proof.Through) {
+		return privacy.Unavailable
+	}
+	if unsigned(row, "decisionResponseVersion") == responseVersion {
+		if !decision.matchesConfirmedBinding(row) {
+			return privacy.Conflict
+		}
+		binding, err := reader.confirmation(ctx, pk, "BINDING", decision, proof.Through, from, until)
+		if err != nil {
+			return err
+		}
+		if before.earliest.Before(binding.Through) {
+			return privacy.Unavailable
+		}
+		return d.writeDecisionTransaction(ctx, append(reader.guards, types.TransactWriteItem{
+			ConditionCheck: d.transitionCaseGuard(primary, row),
+		}))
 	}
 	guard := d.transitionCaseGuard(primary, row)
 	names, values := guard.ExpressionAttributeNames, guard.ExpressionAttributeValues
@@ -113,13 +170,87 @@ func (d *DynamoDB) bindDeliveryDecision(ctx context.Context, id privacy.Ref, res
 	names["#plan"], values[":plan"] = "decisionDeliveryPlan", stringValue(string(decision.Plan))
 	names["#recipient"], values[":recipient"] = "decisionDeliveryRecipient", stringValue(string(decision.Recipient))
 	names["#channel"], values[":channel"] = "decisionDeliveryChannel", stringValue(string(decision.Channel))
-	_, err = d.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
-		TransactItems: append(reader.guards, types.TransactWriteItem{Update: &types.Update{
-			TableName: guard.TableName, Key: guard.Key, ConditionExpression: guard.ConditionExpression,
-			UpdateExpression:         aws.String("SET #dv = :dv, #rv = :rv, #mode = :mode, #plan = :plan, #recipient = :recipient, #channel = :channel"),
-			ExpressionAttributeNames: names, ExpressionAttributeValues: values,
-		}}),
-	})
+	update := "SET #dv = :dv, #rv = :rv, #mode = :mode, #plan = :plan, #recipient = :recipient, #channel = :channel, #token = :token"
+	names["#token"], values[":token"] = "decisionBindingToken", stringValue(string(decision.Evidence.Token))
+	writes := append(reader.guards, types.TransactWriteItem{Update: &types.Update{
+		TableName: guard.TableName, Key: guard.Key, ConditionExpression: guard.ConditionExpression,
+		UpdateExpression: aws.String(update), ExpressionAttributeNames: names, ExpressionAttributeValues: values,
+	}})
+	bound := maps.Clone(row)
+	for name, value := range map[string]string{"#dv": ":dv", "#rv": ":rv", "#mode": ":mode", "#plan": ":plan", "#recipient": ":recipient", "#channel": ":channel", "#token": ":token"} {
+		bound[names[name]] = values[value]
+	}
+	return d.writeConfirmedDecision(ctx, pk, "BINDING", decision, before, current.UpdatedAt, from, until, writes,
+		types.TransactWriteItem{ConditionCheck: d.transitionCaseGuard(primary, bound)})
+}
+
+type deliveryConfirmation struct {
+	Digest        [sha256.Size]byte
+	From, Through time.Time
+}
+
+func (p privateDeliveryDecision) confirmationKey(pk, phase string) item {
+	return key(pk, "PRIVATE_DELIVERY_CONFIRMATION#"+phase+"#"+string(p.Evidence.Token))
+}
+
+func (p privateDeliveryDecision) digest() [sha256.Size]byte {
+	payload, _ := json.Marshal(p) // All fields are serializable for validated decisions.
+	return sha256.Sum256(payload)
+}
+
+func (r *deliveryGuardReader) confirmation(ctx context.Context, pk, phase string, decision privateDeliveryDecision, respondedAt, from, until time.Time) (deliveryConfirmation, error) {
+	var proof deliveryConfirmation
+	if !decision.hasEvidence() {
+		return proof, privacy.Conflict
+	}
+	if err := r.read(ctx, decision.confirmationKey(pk, phase), &proof); err != nil {
+		return proof, err
+	}
+	if proof.Digest != decision.digest() || from.IsZero() || respondedAt.IsZero() ||
+		proof.From.Before(from) || proof.From.Before(respondedAt) || proof.Through.Before(proof.From) ||
+		!proof.Through.Before(until) || proof.Through.Sub(proof.From) > maxTransitionTimeUncertainty {
+		return proof, privacy.Conflict
+	}
+	return proof, nil
+}
+
+// A successful write followed by a trusted time sample proves that the write
+// was acknowledged before expiry. A timeout only limits waiting. Retries
+// must read the durable confirmation and cannot attest a previous attempt.
+func (d *DynamoDB) writeConfirmedDecision(ctx context.Context, pk, phase string, decision privateDeliveryDecision, before transitionTimeSample, respondedAt, from, until time.Time, writes []types.TransactWriteItem, committed types.TransactWriteItem) error {
+	remaining, err := before.validUntil(until, privacy.Conflict)
+	if err != nil {
+		return err
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, remaining)
+	err = d.writeDecisionTransaction(writeCtx, writes)
+	cancel()
+	if err != nil {
+		return err
+	}
+	after, _, err := d.deliveryDecisionTime(ctx, respondedAt, from, until)
+	if err != nil {
+		return err
+	}
+	if after.earliest.Before(before.earliest) {
+		return privacy.Unavailable
+	}
+	proof := deliveryConfirmation{Digest: decision.digest(), From: after.earliest, Through: after.latest}
+	payload, err := json.Marshal(proof)
+	if err != nil {
+		return privacy.Unavailable
+	}
+	row := decision.confirmationKey(pk, phase)
+	row["payload"] = stringValue(string(payload))
+	return d.writeDecisionTransaction(ctx, append(writes[:len(writes)-1], committed, d.put(row)))
+}
+
+func (d *DynamoDB) writeDecisionTransaction(ctx context.Context, writes []types.TransactWriteItem) error {
+	_, err := d.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: writes})
+	return deliveryDecisionWriteError(err)
+}
+
+func deliveryDecisionWriteError(err error) error {
 	if err == nil {
 		return nil
 	}

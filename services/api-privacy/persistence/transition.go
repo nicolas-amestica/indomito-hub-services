@@ -412,7 +412,7 @@ func (d *DynamoDB) transitionCaseGuard(primary, row item) *types.ConditionCheck 
 	names := make(map[string]string)
 	values := make(item)
 	condition := "attribute_exists(PK)"
-	for i, field := range []string{"state", "version", "assignedTo", "right", "receivedAt", "updatedAt", "decision", "decisionVersion", "decisionResponseVersion", "decisionDeliveryMode", "decisionDeliveryPlan", "decisionDeliveryRecipient", "decisionDeliveryChannel", "claimant", "subject", "trip"} {
+	for i, field := range []string{"state", "version", "assignedTo", "right", "receivedAt", "updatedAt", "decision", "decisionVersion", "decisionResponseVersion", "decisionDeliveryMode", "decisionDeliveryPlan", "decisionDeliveryRecipient", "decisionDeliveryChannel", "claimant", "subject", "trip", "decisionBindingToken"} {
 		suffix := strconv.Itoa(i)
 		name, value := "#read"+suffix, ":read"+suffix
 		names[name] = field
