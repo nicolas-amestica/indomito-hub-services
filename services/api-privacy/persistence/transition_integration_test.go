@@ -344,6 +344,7 @@ func TestDynamoDBLocalTransitions(t *testing.T) {
 			}
 			if !reflect.DeepEqual(get(primary), afterBegin) ||
 				len(get(key(c.pk, "TRANSITION_RESULT#3"))) != 0 ||
+				len(get(requestAuditKey(c.id, 3))) != 0 ||
 				len(get(key("OUTBOX#PRIVACY", eventID))) != 0 {
 				t.Fatal("late private decision produced a visible effect")
 			}
@@ -524,6 +525,10 @@ func TestDynamoDBLocalTransitions(t *testing.T) {
 			strings.Contains(raw, string(verify.EvidenceRef)) || strings.Contains(raw, string(scope.Subject)) {
 			t.Fatal("invalid or private transition event")
 		}
+		indexed, err := restarted.ReadRequestAuditRef(ctx, event.Aggregate, event.Version)
+		if err != nil || string(indexed) != text(row, "SK") {
+			t.Fatalf("expected the original event reference for version %d: %v", event.Version, err)
+		}
 		if event.Aggregate == c.id && event.Type == privacy.RequestTransitioned {
 			if requestEvents[event.Version] {
 				t.Fatal("duplicate transition event")
@@ -544,7 +549,7 @@ func TestDynamoDBLocalTransitions(t *testing.T) {
 		}
 		return rows.Items
 	}
-	checkCoverageConflict := func(t *testing.T, c testCase, command domain.TransitionInput, mutate func()) {
+	checkProjectionConflict := func(t *testing.T, c testCase, command domain.TransitionInput, mutate func()) {
 		t.Helper()
 		primary := key(c.pk, "CASE")
 		result := key(c.pk, "TRANSITION_RESULT#"+strconv.FormatUint(command.ExpectedVersion+1, 10))
@@ -568,6 +573,23 @@ func TestDynamoDBLocalTransitions(t *testing.T) {
 			t.Fatalf("fenced %s mutated case, result or outbox", command.Type)
 		}
 	}
+	t.Run("audit index collision rolls back projection", func(t *testing.T) {
+		c := intake(true)
+		original, err := store.ReadRequestAuditRef(ctx, c.id, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		collision := requestAuditRow(c.id, 2, ref())
+		checkProjectionConflict(t, c, inputFor(c, domain.BeginVerification, 1), func() {
+			put(collision)
+		})
+		if !reflect.DeepEqual(collision, get(requestAuditKey(c.id, 2))) {
+			t.Fatal("projection changed the occupied audit index")
+		}
+		if got, err := store.ReadRequestAuditRef(ctx, c.id, 1); err != nil || got != original {
+			t.Fatalf("projection changed the original audit reference: %v", err)
+		}
+	})
 	t.Run("new coverage revision fences VERIFY", func(t *testing.T) {
 		c := intake(true)
 		requireSuccess(c, domain.BeginVerification, 1, privacy.Verifying, "")
@@ -576,7 +598,7 @@ func TestDynamoDBLocalTransitions(t *testing.T) {
 		for _, category := range domain.CoverageCatalog() {
 			inventory.Copies = append(inventory.Copies, domain.InventoryCopy{Key: ref(), Category: category, Version: 1})
 		}
-		checkCoverageConflict(t, c, command, func() {
+		checkProjectionConflict(t, c, command, func() {
 			if revision, err := store.PublishCoverageManifest(ctx, 1, 2, inventory); err != nil || revision != 2 {
 				t.Fatalf("advance coverage revision: %d %v", revision, err)
 			}
@@ -600,7 +622,7 @@ func TestDynamoDBLocalTransitions(t *testing.T) {
 				if len(data) == 0 {
 					t.Fatal("expected published coverage fragment")
 				}
-				checkCoverageConflict(t, c, command, func() {
+				checkProjectionConflict(t, c, command, func() {
 					if mutation == "delete" {
 						if _, err := client.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: &table, Key: fragmentKey}); err != nil {
 							t.Fatal(err)

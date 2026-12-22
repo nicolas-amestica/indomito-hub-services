@@ -178,7 +178,7 @@ func TestCommitRequiresExactProofAfterUncertainWrite(t *testing.T) {
 		store, err := NewDynamoDB(testClient{
 			write: func(input *dynamodb.TransactWriteItemsInput) (*dynamodb.TransactWriteItemsOutput, error) {
 				writes := input.TransactItems
-				if len(writes) != 4 || !strings.Contains(aws.ToString(writes[0].Update.ConditionExpression), "#version = :previous") ||
+				if len(writes) != 5 || text(writes[4].Put.Item, "eventRef") != string(receipt.EventID) || !strings.Contains(aws.ToString(writes[0].Update.ConditionExpression), "#version = :previous") ||
 					text(writes[0].Update.ExpressionAttributeValues, ":fence") != string(attempt.Fence) ||
 					writes[1].Put.Item["value"] != nil || text(writes[2].Put.Item, "value") != receipt.ContactValue ||
 					strings.Contains(text(writes[3].Put.Item, "event"), receipt.ContactValue) {
@@ -303,7 +303,7 @@ func TestReconcileIntakeUsesOriginalDurableWork(t *testing.T) {
 		},
 		write: func(input *dynamodb.TransactWriteItemsInput) (*dynamodb.TransactWriteItemsOutput, error) {
 			writes := input.TransactItems
-			if len(writes) != 6 || aws.ToString(input.ClientRequestToken) != string(attempt.Fence) {
+			if len(writes) != 7 || text(writes[6].Put.Item, "eventRef") != string(receipt.EventID) || aws.ToString(input.ClientRequestToken) != string(attempt.Fence) {
 				t.Fatal("expected a single fenced commit of the original work")
 			}
 			update := writes[0].Update
@@ -397,7 +397,7 @@ func TestTransitionRecoversOnlyItsCommittedCommand(t *testing.T) {
 				return nil, errors.New("synthetic decision reply loss")
 			}
 			commits++
-			if len(writes) != 6 || writes[0].ConditionCheck == nil || writes[1].Update == nil ||
+			if len(writes) != 7 || text(writes[6].Put.Item, "eventRef") != text(writes[3].Put.Item, "SK") || writes[0].ConditionCheck == nil || writes[1].Update == nil ||
 				writes[2].Put == nil || writes[3].Put == nil || writes[4].ConditionCheck == nil || writes[5].ConditionCheck == nil {
 				t.Fatal("expected a single transaction with guards, case CAS, result and outbox")
 			}

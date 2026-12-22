@@ -141,6 +141,7 @@ func TestDynamoDBLocalIntake(t *testing.T) {
 	if err := store.Reserve(ctx, stale); err != nil {
 		t.Fatal(err)
 	}
+	staleFence := stale.Fence
 	stale.Fence = privacy.Ref(ulid.Make().String())
 	if err := store.Commit(ctx, stale, staleReceipt); err != privacy.Unavailable {
 		t.Fatalf("wrong fence was accepted: %v", err)
@@ -157,6 +158,39 @@ func TestDynamoDBLocalIntake(t *testing.T) {
 	if err != nil || len(events.Items) != 1 || strings.Contains(text(events.Items[0], "event"), "example.test") ||
 		!strings.Contains(text(events.Items[0], "event"), string(privacy.RequestReceived)) {
 		t.Fatal("expected one anonymous intake event without contact data")
+	}
+
+	eventRef, err := store.ReadRequestAuditRef(ctx, privacy.Ref(ref), 1)
+	if err != nil || string(eventRef) != text(events.Items[0], "SK") {
+		t.Fatal("intake replay did not preserve the original audit reference")
+	}
+	if _, err := store.ReadRequestAuditRef(ctx, staleReceipt.ID, 1); err != privacy.NotFound {
+		t.Fatal("failed CAS created an audit reference")
+	}
+
+	// A pre-existing index must abort the entire transaction, even with a valid fence.
+	occupied := requestAuditRow(staleReceipt.ID, 1, eventRef)
+	if _, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: &table, Item: occupied}); err != nil {
+		t.Fatal(err)
+	}
+	stale.Fence = staleFence
+	if err := store.Commit(ctx, stale, staleReceipt); err != privacy.Unavailable {
+		t.Fatalf("expected the audit collision to block commit: %v", err)
+	}
+	for _, primary := range []item{
+		key("REQUEST#"+string(staleReceipt.ID), "CASE"),
+		key("CONTACT#"+string(staleReceipt.ID), "DECLARED"),
+		key(privacyOutboxPK, string(staleReceipt.EventID)),
+	} {
+		if row, err := store.get(ctx, primary); err != nil || len(row) != 0 {
+			t.Fatal("audit collision left a partial write")
+		}
+	}
+	if row, err := store.get(ctx, requestAuditKey(staleReceipt.ID, 1)); err != nil || text(row, "eventRef") != string(eventRef) {
+		t.Fatal("audit collision overwrote the existing reference")
+	}
+	if _, err := store.ReadRequestAuditRef(ctx, staleReceipt.ID, 1); err != privacy.Unavailable {
+		t.Fatal("audit read accepted a cross-case reference")
 	}
 
 	id, err = ulid.New(ulid.Timestamp(now.Add(time.Millisecond)), nil)
@@ -255,6 +289,9 @@ func TestDynamoDBLocalIntake(t *testing.T) {
 		t.Fatal("recovery did not seal the original reservation")
 	}
 	ref = text(row, "requestRef")
+	if _, err := restarted.ReadRequestAuditRef(ctx, privacy.Ref(ref), 1); err != nil {
+		t.Fatal("reconciled intake did not index its original outbox event")
+	}
 	request, err = restarted.get(ctx, key("REQUEST#"+ref, "CASE"))
 	policyVersion, _ := request["deadlinePolicyVersion"].(*types.AttributeValueMemberN)
 	if err != nil || text(request, "receivedAt") != originalTime.Format(time.RFC3339Nano) ||

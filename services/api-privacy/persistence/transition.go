@@ -212,7 +212,7 @@ func (d *DynamoDB) ApplyTransition(ctx context.Context, requestID, actor, operat
 	}
 	resultRow := key(pk, text(resultKey, "SK"))
 	resultRow["payload"] = stringValue(string(resultJSON))
-	outbox := key("OUTBOX#PRIVACY", string(eventID))
+	outbox := key(privacyOutboxPK, string(eventID))
 	outbox["event"] = stringValue(string(eventJSON))
 
 	caseGuard := d.transitionCaseGuard(caseKey, caseRow)
@@ -262,6 +262,7 @@ func (d *DynamoDB) ApplyTransition(ctx context.Context, requestID, actor, operat
 			d.transitionGuard(key(pk, text(decision, "SK")), "token", decision["token"]),
 		}
 		writes = append(writes, guards...)
+		writes = append(writes, d.put(requestAuditRow(requestID, next.Version, eventID)))
 		_, err = d.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: writes})
 		if err == nil {
 			return view, nil
