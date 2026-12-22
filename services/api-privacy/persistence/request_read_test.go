@@ -16,6 +16,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"ind-hub-api-gox-sls-pri-gh/libs/privacy"
 	"ind-hub-api-gox-sls-pri-gh/services/api-privacy/domain"
+	"ind-hub-api-gox-sls-pri-gh/services/api-privacy/internal/requesthttp"
 )
 
 type readSnapshotClient struct {
@@ -117,46 +118,52 @@ func checkRequestReadContract(t *testing.T, ctx context.Context, client *readSna
 	writeAuthority(holderAuthority)
 	writeAuthority(representativeAuthority)
 
-	for _, session := range []domain.ReadSession{operator, holder, representative} {
-		view, err := store.ReadRequest(ctx, id, session)
-		if err != nil {
-			t.Fatal(err)
+	handler := requesthttp.NewReadHandler(store.ReadRequest)
+	serve := func(id privacy.Ref, s domain.ReadSession) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/?id="+string(operator.ID), strings.NewReader(string(operator.Actor)))
+		req.SetPathValue("id", string(id))
+		req.Header.Set("Authorization", string(operator.ID))
+		req.Header.Set("X-Correlation-Id", "untrusted")
+		if s != (domain.ReadSession{}) {
+			req = req.WithContext(requesthttp.WithReadSession(req.Context(), s))
 		}
-		data, err := json.Marshal(view)
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		if trace := res.Header().Get("X-Correlation-Id"); trace == "" || trace == "untrusted" ||
+			res.Header().Get("Cache-Control") != "no-store" || res.Header().Get("Content-Type") != "application/json" {
+			t.Fatal("unexpected HTTP response headers")
+		}
+		return res
+	}
+	for _, session := range []domain.ReadSession{operator, holder, representative} {
+		res := serve(id, session)
 		want := map[string]any{
 			"id": string(id), "right": "ACCESS", "state": "IN_REVIEW", "version": float64(3),
 			"receivedAt": now.Add(-time.Hour).Format(time.RFC3339), "updatedAt": now.Format(time.RFC3339),
 		}
 		var fields map[string]any
-		if err != nil || json.Unmarshal(data, &fields) != nil || !reflect.DeepEqual(fields, want) {
+		if res.Code != http.StatusOK || json.Unmarshal(res.Body.Bytes(), &fields) != nil || !reflect.DeepEqual(fields, want) {
 			t.Fatal("unexpected RequestView projection")
 		}
 	}
 
-	trace := privacy.NewCorrelation()
+	const normalizedTrace = "server-trace"
 	checkError := func(id privacy.Ref, s domain.ReadSession, code privacy.Code, status int) string {
 		t.Helper()
-		view, err := store.ReadRequest(ctx, id, s)
-		if err != code || view != (domain.RequestView{}) {
-			t.Fatalf("got error %v, want %v and empty view", err, code)
-		}
-		res := httptest.NewRecorder()
-		if err := privacy.WriteError(res, trace, code, 0); err != nil {
-			t.Fatal(err)
-		}
+		res := serve(id, s)
+		trace := res.Header().Get("X-Correlation-Id")
 		var envelope map[string]json.RawMessage
-		if res.Code != status || res.Header().Get("Content-Type") != "application/json" ||
-			res.Header().Get("Cache-Control") != "no-store" || res.Header().Get("X-Correlation-Id") != string(trace.ID()) ||
+		if res.Code != status ||
 			json.Unmarshal(res.Body.Bytes(), &envelope) != nil || len(envelope) != 4 ||
 			string(envelope["code"]) != `"`+string(code)+`"` || len(envelope["message"]) <= 2 ||
-			string(envelope["details"]) != "{}" || string(envelope["traceId"]) != `"`+string(trace.ID())+`"` {
-			t.Fatal("unexpected HTTP error contract")
+			string(envelope["details"]) != "{}" || string(envelope["traceId"]) != `"`+trace+`"` {
+			t.Fatalf("unexpected HTTP error contract for %s: status %d, expected %d", code, res.Code, status)
 		}
-		return res.Body.String()
+		return strings.ReplaceAll(res.Body.String(), trace, normalizedTrace)
 	}
 
 	missing := ref()
-	checkError(missing, domain.ReadSession{}, privacy.Unauthorized, http.StatusUnauthorized)
+	checkError(id, domain.ReadSession{}, privacy.Unauthorized, http.StatusUnauthorized)
 	incompatible := holder
 	incompatible.Kind = "NEUTRAL"
 	put(credential(incompatible))
@@ -180,7 +187,7 @@ func checkRequestReadContract(t *testing.T, ctx context.Context, client *readSna
 	checkError(missing, wrongVersion, privacy.Unauthorized, http.StatusUnauthorized)
 	checkError("invalid", holder, privacy.Invalid, http.StatusBadRequest)
 	absent := checkError(missing, representative, privacy.NotFound, http.StatusNotFound)
-	wantAbsent := `{"code":"RESOURCE_NOT_FOUND","message":"Recurso no encontrado","details":{},"traceId":"` + string(trace.ID()) + `"}` + "\n"
+	wantAbsent := `{"code":"RESOURCE_NOT_FOUND","message":"Recurso no encontrado","details":{},"traceId":"` + normalizedTrace + `"}` + "\n"
 	if absent != wantAbsent {
 		t.Fatal("unexpected generic HTTP 404 body")
 	}
@@ -317,14 +324,11 @@ func checkRequestReadContract(t *testing.T, ctx context.Context, client *readSna
 			checkError(id, operator, privacy.Unavailable, http.StatusServiceUnavailable)
 			continue
 		}
-		view, err := store.ReadRequest(ctx, id, operator)
-		if err != nil || view.State != tc.state || view.Decision != tc.decision {
-			t.Fatalf("unexpected result for state %s: %v", tc.state, err)
-		}
-		data, err := json.Marshal(view)
+		res := serve(id, operator)
 		var fields map[string]json.RawMessage
-		if err != nil || json.Unmarshal(data, &fields) != nil {
-			t.Fatal("invalid RequestView JSON")
+		if res.Code != http.StatusOK || json.Unmarshal(res.Body.Bytes(), &fields) != nil ||
+			string(fields["state"]) != `"`+string(tc.state)+`"` {
+			t.Fatalf("unexpected HTTP response for state %s", tc.state)
 		}
 		if value, present := fields["decision"]; present != (tc.decision != "") ||
 			(present && string(value) != `"`+string(tc.decision)+`"`) {
