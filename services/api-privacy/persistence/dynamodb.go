@@ -31,6 +31,8 @@ type DynamoDB struct {
 	client         DynamoClient
 	table          *string
 	transitionTime TransitionTimeSource
+
+	taxRetentionSources func(privacy.Ref) taxRetentionSources
 }
 
 var _ domain.DurableIntakeStore = (*DynamoDB)(nil)
