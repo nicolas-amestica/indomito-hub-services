@@ -2,6 +2,7 @@ package requesthttp
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -28,7 +29,7 @@ func TestIntakeHandler(t *testing.T) {
 	}
 	handler := NewIntakeHandler(intake)
 	key := "legacy-attempt-key"
-	atLimit := validIntakeBody + strings.Repeat(" ", maxIntakeBodyBytes-len(validIntakeBody))
+	atLimit := validIntakeBody + strings.Repeat(" ", maxJSONBodyBytes-len(validIntakeBody))
 	seen := map[string]bool{}
 	for _, tc := range []struct {
 		name, body string
@@ -98,6 +99,32 @@ func TestIntakeHandler(t *testing.T) {
 				string(envelope.Details) != "{}" || calls != before ||
 				strings.Contains(res.Body.String(), "example.test") || strings.Contains(res.Body.String(), key) {
 				t.Fatal("expected a safe canonical error before submission")
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name  string
+		media []string
+		body  io.Reader
+		code  privacy.Code
+	}{
+		{"duplicate media", []string{"application/json", "application/json"}, strings.NewReader(validIntakeBody), privacy.UnsupportedMedia},
+		{"non UTF-8 charset", []string{"application/json; charset=iso-8859-1"}, strings.NewReader(validIntakeBody), privacy.UnsupportedMedia},
+		{"body read failure", []string{"application/json"}, io.MultiReader(strings.NewReader(validIntakeBody), failedBodyReader{}), privacy.Malformed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := calls
+			req := httptest.NewRequest(http.MethodPost, "/", tc.body)
+			req.Header["Content-Type"] = tc.media
+			req.Header.Set("Idempotency-Key", key)
+			res := httptest.NewRecorder()
+			handler.ServeHTTP(res, req)
+			var envelope struct{ Code privacy.Code }
+			if res.Code != tc.code.HTTPStatus() || res.Header().Get("Cache-Control") != "no-store" ||
+				json.Unmarshal(res.Body.Bytes(), &envelope) != nil || envelope.Code != tc.code ||
+				strings.Contains(res.Body.String(), "private reader error") || calls != before {
+				t.Fatal("expected private rejection before intake submission")
 			}
 		})
 	}

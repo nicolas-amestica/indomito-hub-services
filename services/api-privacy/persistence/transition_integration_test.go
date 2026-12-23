@@ -8,6 +8,7 @@ import (
 	"errors"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strconv"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"github.com/oklog/ulid/v2"
 	"ind-hub-api-gox-sls-pri-gh/libs/privacy"
 	"ind-hub-api-gox-sls-pri-gh/services/api-privacy/domain"
+	"ind-hub-api-gox-sls-pri-gh/services/api-privacy/internal/requesthttp"
 )
 
 type transitionClient struct {
@@ -549,6 +551,81 @@ func TestDynamoDBLocalTransitions(t *testing.T) {
 		}
 		return rows.Items
 	}
+	t.Run("HTTP contract", func(t *testing.T) {
+		c := intake(false)
+		begin := inputFor(c, domain.BeginVerification, 1)
+		operation := ref()
+		handler := requesthttp.NewTransitionHandler(store.ApplyTransition)
+		post := func(requestCtx context.Context, input domain.TransitionInput, suppliedOperation privacy.Ref) *httptest.ResponseRecorder {
+			t.Helper()
+			body, err := json.Marshal(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(string(body))).WithContext(requestCtx)
+			req.SetPathValue("id", string(c.id))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Operator", string(actor))
+			req.Header.Set("Idempotency-Key", string(suppliedOperation))
+			res := httptest.NewRecorder()
+			handler.ServeHTTP(res, req)
+			return res
+		}
+		expectError := func(res *httptest.ResponseRecorder, want privacy.Code) {
+			t.Helper()
+			var envelope struct {
+				Code    privacy.Code
+				TraceID string
+			}
+			if res.Code != want.HTTPStatus() || json.Unmarshal(res.Body.Bytes(), &envelope) != nil ||
+				envelope.Code != want || envelope.TraceID == "" || envelope.TraceID != res.Header().Get("X-Correlation-Id") ||
+				res.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("expected %s, got HTTP %d", want, res.Code)
+			}
+		}
+		caseKey := key(c.pk, "CASE")
+		resultKey := key(c.pk, "TRANSITION_RESULT#2")
+		decisionKey := key(c.pk, "TRANSITION_DECISION")
+		initial, initialEvents := get(caseKey), outbox(t)
+		expectError(post(ctx, begin, operation), privacy.Unauthorized)
+		expectError(post(requesthttp.WithTransitionAttempt(ctx, ref(), operation), begin, operation), privacy.Forbidden)
+		if !reflect.DeepEqual(initial, get(caseKey)) || len(get(resultKey)) != 0 ||
+			len(get(decisionKey)) != 0 || !reflect.DeepEqual(initialEvents, outbox(t)) {
+			t.Fatal("denied HTTP commands mutated persistence")
+		}
+
+		trusted := requesthttp.WithTransitionAttempt(ctx, actor, operation)
+		firstResponse := post(trusted, begin, ref())
+		var view domain.RequestView
+		if firstResponse.Code != http.StatusOK || json.Unmarshal(firstResponse.Body.Bytes(), &view) != nil ||
+			view.ID != c.id || view.State != privacy.Verifying || view.Version != 2 ||
+			firstResponse.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("unexpected HTTP transition: %d", firstResponse.Code)
+		}
+		committed, result, decision, events := get(caseKey), get(resultKey), get(decisionKey), outbox(t)
+		if unsigned(committed, "version") != 2 || len(result) == 0 || len(events) != len(initialEvents)+1 {
+			t.Fatal("expected one committed transition with its result and audit event")
+		}
+		replay := post(trusted, begin, ref())
+		if replay.Code != http.StatusOK || replay.Body.String() != firstResponse.Body.String() {
+			t.Fatal("expected the original result on replay with the same trusted operation")
+		}
+		expectError(post(requesthttp.WithTransitionAttempt(ctx, actor, ref()), begin, operation), privacy.Conflict)
+
+		closePermission := transitionPermissionKey(actor, domain.Close)
+		closePermission["version"] = number(1)
+		put(closePermission)
+		blocked := requesthttp.WithTransitionAttempt(ctx, actor, ref())
+		expectError(post(blocked, domain.TransitionInput{Type: domain.Close, ExpectedVersion: 2}, ref()), privacy.Conflict)
+		for _, action := range []domain.TransitionType{domain.Resolve, domain.UpdateResponse} {
+			expectError(post(blocked, domain.TransitionInput{Type: action, ExpectedVersion: 2, EvidenceRef: ref()}, ref()), privacy.Conflict)
+		}
+		if !reflect.DeepEqual(committed, get(caseKey)) || !reflect.DeepEqual(result, get(resultKey)) ||
+			!reflect.DeepEqual(decision, get(decisionKey)) || !reflect.DeepEqual(events, outbox(t)) ||
+			len(get(key(c.pk, "TRANSITION_RESULT#3"))) != 0 {
+			t.Fatal("replay or rejected HTTP commands mutated persistence")
+		}
+	})
 	checkProjectionConflict := func(t *testing.T, c testCase, command domain.TransitionInput, mutate func()) {
 		t.Helper()
 		primary := key(c.pk, "CASE")
