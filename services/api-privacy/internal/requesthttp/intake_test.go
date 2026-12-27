@@ -48,6 +48,12 @@ func TestIntakeHandler(t *testing.T) {
 		{"missing key", validIntakeBody, nil, "application/json", false, 400, privacy.Invalid},
 		{"multiple keys", validIntakeBody, []string{key, key}, "application/json", false, 400, privacy.Invalid},
 		{"combined keys", validIntakeBody, []string{key + "," + key}, "application/json", false, 400, privacy.Invalid},
+		{"short key", validIntakeBody, []string{strings.Repeat("a", 15)}, "application/json", false, 400, privacy.Invalid},
+		{"long key", validIntakeBody, []string{strings.Repeat("a", 129)}, "application/json", false, 400, privacy.Invalid},
+		{"invalid email", strings.Replace(validIntakeBody, "synthetic@example.test", "invalid", 1), []string{key}, "application/json", false, 400, privacy.Invalid},
+		{"long email", strings.Replace(validIntakeBody, "synthetic", strings.Repeat("a", 242), 1), []string{key}, "application/json", false, 400, privacy.Invalid},
+		{"email at UTF-8 byte limit", strings.Replace(validIntakeBody, "synthetic@example.test", privacyEmailAtByteLimit, 1), []string{key}, "application/json", false, 202, ""},
+		{"email over UTF-8 byte limit", strings.Replace(validIntakeBody, "synthetic@example.test", privacyEmailOverByteLimit, 1), []string{key}, "application/json", false, 400, privacy.Invalid},
 		{"malformed JSON", `{"right":`, []string{key}, "application/json", false, 400, privacy.Invalid},
 		{"non-object JSON", `[]`, []string{key}, "application/json", false, 400, privacy.Malformed},
 		{"invalid UTF-8", validIntakeBody + "\xff", []string{key}, "application/json", false, 400, privacy.Malformed},
@@ -70,6 +76,7 @@ func TestIntakeHandler(t *testing.T) {
 			}
 			res := httptest.NewRecorder()
 			handler.ServeHTTP(res, req)
+			assertOpenAPIResponse(t, intakePath, http.MethodPost, res)
 
 			header := res.Header()
 			trace := header.Get("X-Correlation-Id")
@@ -83,11 +90,19 @@ func TestIntakeHandler(t *testing.T) {
 				t.Fatalf("unexpected response status or headers: %d", res.Code)
 			}
 			if tc.status == http.StatusAccepted {
+				assertOpenAPIRequest(t, intakePath, tc.body)
 				if res.Body.String() != `{"status":"RECEIVED"}` || calls != before+1 {
 					t.Fatal("expected submission and uniform acknowledgment")
 				}
 				return
 			}
+			switch tc.name {
+			case "short key", "long key", "combined keys":
+				assertOpenAPIParameterRejected(t, intakePath, "post", "Idempotency-Key", tc.keys[0])
+			case "invalid email", "long email":
+				assertOpenAPIRequestRejected(t, intakePath, tc.body)
+			}
+
 			var envelope struct {
 				Code    privacy.Code
 				Message string
@@ -120,6 +135,7 @@ func TestIntakeHandler(t *testing.T) {
 			req.Header.Set("Idempotency-Key", key)
 			res := httptest.NewRecorder()
 			handler.ServeHTTP(res, req)
+			assertOpenAPIResponse(t, intakePath, http.MethodPost, res)
 			var envelope struct{ Code privacy.Code }
 			if res.Code != tc.code.HTTPStatus() || res.Header().Get("Cache-Control") != "no-store" ||
 				json.Unmarshal(res.Body.Bytes(), &envelope) != nil || envelope.Code != tc.code ||
@@ -129,10 +145,12 @@ func TestIntakeHandler(t *testing.T) {
 		})
 	}
 
+	before := calls
 	res := httptest.NewRecorder()
 	handler.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/", nil))
+	assertOpenAPIResponse(t, intakePath, http.MethodPost, res)
 	if res.Code != http.StatusMethodNotAllowed || res.Header().Get("Allow") != http.MethodPost ||
-		res.Header().Get("Cache-Control") != "no-store" || calls != 2 {
+		res.Header().Get("Cache-Control") != "no-store" || calls != before {
 		t.Fatal("expected method rejection before submission")
 	}
 }
