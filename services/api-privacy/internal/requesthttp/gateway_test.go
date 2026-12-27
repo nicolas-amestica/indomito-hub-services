@@ -21,7 +21,9 @@ func TestGatewayOpenAPI(t *testing.T) {
 	ctx := context.Background()
 	id, actor, operation := privacy.NewCorrelation().ID(), privacy.NewCorrelation().ID(), privacy.NewCorrelation().ID()
 	session := domain.ReadSession{Actor: actor, ID: id, Version: 1, Kind: domain.ReadIndividual}
-	authorizer := &events.APIGatewayV2HTTPRequestContextAuthorizerDescription{}
+	authorizer := &events.APIGatewayV2HTTPRequestContextAuthorizerDescription{
+		Lambda: map[string]any{"fixture": "synthetic verified ingress"},
+	}
 	now := time.Unix(0, 0).UTC()
 	view := domain.RequestView{ID: id, Right: privacy.Access, State: privacy.Received, Version: 1, ReceivedAt: now, UpdatedAt: now}
 	consent := domain.ConsentView{ID: id, Active: true, Version: 1, Purpose: privacy.OptionalPhoto, PolicyVersion: 1, UpdatedAt: now}
@@ -112,11 +114,43 @@ func TestGatewayOpenAPI(t *testing.T) {
 				event.Headers["Authorization"] = "Bearer synthetic"
 				event.Headers["X-Operation-Id"] = string(operation)
 				event.RawQueryString = "actor=" + string(actor)
+				// Even preexisting HTTP context attestations must not bypass the resolver.
+				spoofed := WithConsentAttempt(WithTransitionAttempt(WithReadSession(ctx, session), actor, operation), session, operation)
+				for _, denied := range []struct {
+					name       string
+					authorizer *events.APIGatewayV2HTTPRequestContextAuthorizerDescription
+				}{
+					{"missing authorizer", nil},
+					{"JWT only", &events.APIGatewayV2HTTPRequestContextAuthorizerDescription{
+						JWT: &events.APIGatewayV2HTTPRequestContextAuthorizerJWTDescription{Claims: map[string]string{"sub": "synthetic"}},
+					}},
+					{"empty Lambda", &events.APIGatewayV2HTTPRequestContextAuthorizerDescription{Lambda: map[string]any{}}},
+					{"administrative username", &events.APIGatewayV2HTTPRequestContextAuthorizerDescription{
+						Lambda: map[string]any{"userId": "synthetic-username"},
+					}},
+					{"administrative context with extra fields", &events.APIGatewayV2HTTPRequestContextAuthorizerDescription{
+						Lambda: map[string]any{
+							"userId": actor, "email": "synthetic@example.invalid", "rut": "synthetic",
+							"profileCode": "synthetic-admin", "operationId": operation,
+						},
+					}},
+				} {
+					t.Run(denied.name, func(t *testing.T) {
+						event := event
+						event.RequestContext.Authorizer = denied.authorizer
+						permissive := func(context.Context, *events.APIGatewayV2HTTPRequestContextAuthorizerDescription, string, privacy.Ref) (GatewayIdentity, error) {
+							resolved++
+							return GatewayIdentity{Session: session, Operator: actor, OperationID: operation}, nil
+						}
+						checkGatewayResponse(t, NewGatewayHandler(handlers, permissive), spoofed, event, tc.path, tc.method, 401)
+					})
+				}
+				if resolved != wantResolved {
+					t.Fatal("denied ingress reached the resolver")
+				}
 				event.RequestContext.Authorizer = &events.APIGatewayV2HTTPRequestContextAuthorizerDescription{
 					Lambda: map[string]any{"actor": actor, "operationId": operation},
 				}
-				// Even preexisting HTTP context attestations must not bypass the resolver.
-				spoofed := WithConsentAttempt(WithTransitionAttempt(WithReadSession(ctx, session), actor, operation), session, operation)
 				checkGatewayResponse(t, NewGatewayHandler(handlers, nil), spoofed, event, tc.path, tc.method, 401)
 				reject := func(context.Context, *events.APIGatewayV2HTTPRequestContextAuthorizerDescription, string, privacy.Ref) (GatewayIdentity, error) {
 					return GatewayIdentity{Session: session, Operator: actor, OperationID: operation}, errors.New("synthetic denied credential")
@@ -164,6 +198,15 @@ func TestGatewayRejectsInvalidTransport(t *testing.T) {
 			e.RawPath = intakePath + "/synthetic/transiciones"
 			e.RequestContext.HTTP.Path = e.RawPath
 		}, 404},
+		{"plain GET body", readPath, http.MethodGet, func(e *events.APIGatewayV2HTTPRequest) {
+			e.Body = "{}"
+			e.RequestContext.Authorizer = &events.APIGatewayV2HTTPRequestContextAuthorizerDescription{
+				Lambda: map[string]any{"fixture": "synthetic verified ingress"},
+			}
+		}, 400},
+		{"base64 GET body", readPath, http.MethodGet, func(e *events.APIGatewayV2HTTPRequest) {
+			e.Body, e.IsBase64Encoded = base64.StdEncoding.EncodeToString([]byte("{}")), true
+		}, 400},
 		{"invalid base64", intakePath, http.MethodPost, func(e *events.APIGatewayV2HTTPRequest) { e.Body, e.IsBase64Encoded = "synthetic!", true }, 400},
 		{"oversized plain body", intakePath, http.MethodPost, func(e *events.APIGatewayV2HTTPRequest) { e.Body = strings.Repeat(" ", maxJSONBodyBytes+1) }, 413},
 		{"oversized decoded body", intakePath, http.MethodPost, func(e *events.APIGatewayV2HTTPRequest) {
