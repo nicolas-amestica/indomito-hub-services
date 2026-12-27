@@ -1,0 +1,2151 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "API de privacidad",
+    "version": "1.0.0",
+    "description": "Contrato de los handlers HTTP de privacidad. El registro de rutas y la configuración del ingreso quedan a cargo de la integración autorizada."
+  },
+  "paths": {
+    "/privacidad/solicitudes": {
+      "post": {
+        "operationId": "submitPrivacyRequest",
+        "summary": "Presentar solicitud de privacidad",
+        "description": "El acuse es uniforme para entradas válidas, incluidos reintentos y fallos de persistencia. No confirma la creación del expediente ni incluye su referencia.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "description": "Enviar una sola clave y conservarla al reintentar la misma solicitud. Para crear un expediente nuevo se requiere v1_<ULID>, con un ULID canónico en mayúsculas cuya marca de tiempo esté dentro de los últimos 5 minutos según el reloj del servicio, sin fechas futuras.",
+            "schema": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9_-]+$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Un único objeto JSON en UTF-8, de hasta 4096 bytes, sin claves duplicadas.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IntakeInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Acuse uniforme para entradas válidas, incluidos los reintentos, las claves legadas, las claves con formato HTTP válido que no cumplen los requisitos de alta y los fallos de persistencia. El acuse no confirma la creación de un expediente.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntakeReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Solicitud inválida o JSON mal formado.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "VALIDATION_ERROR",
+                            "INVALID_REQUEST_FORMAT"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "El handler rechaza otros métodos con una respuesta vacía.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "Allow": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "POST"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "El cuerpo supera 4096 bytes.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "PAYLOAD_TOO_LARGE"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Se requiere una sola cabecera Content-Type con application/json y, si se indica, charset UTF-8.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "UNSUPPORTED_MEDIA_TYPE"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/privacidad/solicitudes/{id}": {
+      "get": {
+        "operationId": "getPrivacyRequest",
+        "summary": "Consultar expediente de privacidad",
+        "description": "Requiere una sesión atestada por el ingreso confiable y permiso vigente. El operador debe estar asignado al expediente y una sesión individual debe tener facultad vigente sobre él.",
+        "security": [
+          {
+            "trustedIngress": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/OpaqueRef"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Proyección del recurso.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Identificador inválido.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "VALIDATION_ERROR"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Falta un contexto autenticado válido.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "UNAUTHORIZED"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "El actor carece del permiso requerido.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "FORBIDDEN"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Recurso ausente o fuera del alcance del actor.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "RESOURCE_NOT_FOUND"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "El handler rechaza otros métodos con una respuesta vacía.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "Allow": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "GET"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error interno.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "INTERNAL_ERROR"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Dependencia no disponible.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "DEPENDENCY_UNAVAILABLE"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/privacidad/solicitudes/{id}/transiciones": {
+      "post": {
+        "operationId": "transitionPrivacyRequest",
+        "summary": "Aplicar transición al expediente",
+        "description": "Requiere un operador atestado, autorizado y asignado al expediente. La versión esperada controla la concurrencia. CLOSE usa evidencia resuelta por el servicio. El ingreso confiable asigna el identificador de operación y debe reutilizarlo en los reintentos.",
+        "security": [
+          {
+            "trustedIngress": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/OpaqueRef"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Un único objeto JSON en UTF-8, de hasta 4096 bytes, sin claves duplicadas.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TransitionInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Proyección del recurso.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Solicitud inválida o JSON mal formado.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "VALIDATION_ERROR",
+                            "INVALID_REQUEST_FORMAT"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Falta un contexto autenticado válido.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "UNAUTHORIZED"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "El actor carece del permiso requerido.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "FORBIDDEN"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Recurso ausente o fuera del alcance del actor.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "RESOURCE_NOT_FOUND"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "El handler rechaza otros métodos con una respuesta vacía.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "Allow": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "POST"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflicto de versión, estado u operación.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "CONFLICT"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "El cuerpo supera 4096 bytes.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "PAYLOAD_TOO_LARGE"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Se requiere una sola cabecera Content-Type con application/json y, si se indica, charset UTF-8.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "UNSUPPORTED_MEDIA_TYPE"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error interno.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "INTERNAL_ERROR"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Dependencia no disponible.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "DEPENDENCY_UNAVAILABLE"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/privacidad/consentimientos": {
+      "post": {
+        "operationId": "grantPrivacyConsent",
+        "summary": "Otorgar consentimiento",
+        "description": "Requiere una sesión individual atestada, permiso vigente y facultad sobre el titular. La versión esperada es cero para crear o la versión vigente para actualizar. El ingreso confiable asigna el identificador de operación y debe reutilizarlo en los reintentos.",
+        "security": [
+          {
+            "trustedIngress": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Un único objeto JSON en UTF-8, de hasta 4096 bytes, sin claves duplicadas.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GrantConsentInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Proyección del recurso.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConsentView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Solicitud inválida o JSON mal formado.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "VALIDATION_ERROR",
+                            "INVALID_REQUEST_FORMAT"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Falta un contexto autenticado válido.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "UNAUTHORIZED"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "El actor carece del permiso requerido.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "FORBIDDEN"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Recurso ausente o fuera del alcance del actor.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "RESOURCE_NOT_FOUND"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "El handler rechaza otros métodos con una respuesta vacía.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "Allow": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "POST"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflicto de versión, estado u operación.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "CONFLICT"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "El cuerpo supera 4096 bytes.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "PAYLOAD_TOO_LARGE"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Se requiere una sola cabecera Content-Type con application/json y, si se indica, charset UTF-8.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "UNSUPPORTED_MEDIA_TYPE"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error interno.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "INTERNAL_ERROR"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Dependencia no disponible.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "DEPENDENCY_UNAVAILABLE"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/privacidad/consentimientos/{id}/revocaciones": {
+      "post": {
+        "operationId": "revokePrivacyConsent",
+        "summary": "Revocar consentimiento",
+        "description": "Requiere una sesión individual atestada, permiso vigente y facultad sobre el titular. La versión esperada debe coincidir con la vigente. El ingreso confiable asigna el identificador de operación y debe reutilizarlo en los reintentos.",
+        "security": [
+          {
+            "trustedIngress": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/OpaqueRef"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Un único objeto JSON en UTF-8, de hasta 4096 bytes, sin claves duplicadas.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevokeConsentInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Proyección del recurso.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConsentView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Solicitud inválida o JSON mal formado.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "VALIDATION_ERROR",
+                            "INVALID_REQUEST_FORMAT"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Falta un contexto autenticado válido.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "UNAUTHORIZED"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "El actor carece del permiso requerido.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "FORBIDDEN"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Recurso ausente o fuera del alcance del actor.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "RESOURCE_NOT_FOUND"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "El handler rechaza otros métodos con una respuesta vacía.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "Allow": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "POST"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflicto de versión, estado u operación.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "CONFLICT"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "El cuerpo supera 4096 bytes.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "PAYLOAD_TOO_LARGE"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Se requiere una sola cabecera Content-Type con application/json y, si se indica, charset UTF-8.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "UNSUPPORTED_MEDIA_TYPE"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error interno.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "INTERNAL_ERROR"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Dependencia no disponible.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "X-Correlation-Id": {
+                "required": true,
+                "description": "ULID generado por el servicio.",
+                "schema": {
+                  "$ref": "#/components/schemas/OpaqueRef"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrivacyError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "DEPENDENCY_UNAVAILABLE"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "trustedIngress": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "El ingreso confiable autentica al actor e inyecta el contexto atestado que consume el handler."
+      }
+    },
+    "schemas": {
+      "OpaqueRef": {
+        "type": "string",
+        "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$",
+        "not": {
+          "const": "00000000000000000000000000"
+        },
+        "minLength": 26,
+        "maxLength": 26
+      },
+      "Right": {
+        "type": "string",
+        "enum": [
+          "ACCESS",
+          "RECTIFICATION",
+          "ERASURE",
+          "OBJECTION",
+          "PORTABILITY",
+          "RESTRICTION"
+        ]
+      },
+      "Purpose": {
+        "type": "string",
+        "enum": [
+          "OPTIONAL_MARKETING",
+          "OPTIONAL_PHOTO"
+        ]
+      },
+      "IntakeInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "right",
+          "contactChannel",
+          "contactValue"
+        ],
+        "properties": {
+          "right": {
+            "$ref": "#/components/schemas/Right"
+          },
+          "contactChannel": {
+            "type": "string",
+            "enum": [
+              "EMAIL"
+            ]
+          },
+          "contactValue": {
+            "type": "string",
+            "format": "email",
+            "maxLength": 254,
+            "x-max-utf8-bytes": 254,
+            "description": "Dirección de correo simple sin nombre para mostrar. El servidor limita el valor decodificado a 254 bytes UTF-8, además del límite de caracteres de maxLength."
+          }
+        }
+      },
+      "IntakeReceipt": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "RECEIVED"
+            ]
+          }
+        }
+      },
+      "TransitionInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "expectedVersion"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "BEGIN_VERIFICATION",
+              "VERIFY",
+              "START",
+              "DENY_UNVERIFIED",
+              "DENY",
+              "RESOLVE",
+              "CLOSE",
+              "UPDATE_RESPONSE"
+            ]
+          },
+          "expectedVersion": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 18446744073709551615,
+            "x-json-number-lexeme-pattern": "^(0|[1-9][0-9]*)$",
+            "description": "Enviar como número JSON en notación entera decimal sin signo, fracción ni exponente. Se aplican los límites numéricos del esquema."
+          },
+          "evidenceRef": {
+            "$ref": "#/components/schemas/OpaqueRef"
+          }
+        },
+        "if": {
+          "properties": {
+            "type": {
+              "const": "CLOSE"
+            }
+          }
+        },
+        "then": {
+          "not": {
+            "required": [
+              "evidenceRef"
+            ]
+          }
+        },
+        "else": {
+          "required": [
+            "evidenceRef"
+          ]
+        }
+      },
+      "RequestView": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "right",
+          "state",
+          "version",
+          "receivedAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/OpaqueRef"
+          },
+          "right": {
+            "$ref": "#/components/schemas/Right"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "RECEIVED",
+              "VERIFYING",
+              "IN_REVIEW",
+              "EXECUTING",
+              "RESPONDED",
+              "CLOSED"
+            ]
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 18446744073709551615
+          },
+          "receivedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "decision": {
+            "type": "string",
+            "enum": [
+              "FULFILLED",
+              "PARTIAL",
+              "REFUSED",
+              "UNVERIFIED"
+            ]
+          }
+        },
+        "if": {
+          "properties": {
+            "state": {
+              "type": "string",
+              "enum": [
+                "RESPONDED",
+                "CLOSED"
+              ]
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "decision"
+          ]
+        },
+        "else": {
+          "not": {
+            "required": [
+              "decision"
+            ]
+          }
+        }
+      },
+      "GrantConsentInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "subjectRef",
+          "purpose",
+          "policyVersion",
+          "expectedVersion"
+        ],
+        "properties": {
+          "subjectRef": {
+            "$ref": "#/components/schemas/OpaqueRef"
+          },
+          "purpose": {
+            "$ref": "#/components/schemas/Purpose"
+          },
+          "policyVersion": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 18446744073709551615,
+            "x-json-number-lexeme-pattern": "^(0|[1-9][0-9]*)$",
+            "description": "Enviar como número JSON en notación entera decimal sin signo, fracción ni exponente. Se aplican los límites numéricos del esquema."
+          },
+          "expectedVersion": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "x-json-number-lexeme-pattern": "^(0|[1-9][0-9]*)$",
+            "description": "Enviar como número JSON en notación entera decimal sin signo, fracción ni exponente. Se aplican los límites numéricos del esquema."
+          }
+        }
+      },
+      "RevokeConsentInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "expectedVersion"
+        ],
+        "properties": {
+          "expectedVersion": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 18446744073709551615,
+            "x-json-number-lexeme-pattern": "^(0|[1-9][0-9]*)$",
+            "description": "Enviar como número JSON en notación entera decimal sin signo, fracción ni exponente. Se aplican los límites numéricos del esquema."
+          }
+        }
+      },
+      "ConsentView": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "purpose",
+          "policyVersion",
+          "version",
+          "active",
+          "updatedAt"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/OpaqueRef"
+          },
+          "purpose": {
+            "$ref": "#/components/schemas/Purpose"
+          },
+          "policyVersion": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 18446744073709551615
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 18446744073709551615
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "PrivacyError": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "code",
+          "message",
+          "details",
+          "traceId"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "details": {
+            "type": "object",
+            "additionalProperties": false
+          },
+          "traceId": {
+            "$ref": "#/components/schemas/OpaqueRef"
+          }
+        }
+      }
+    }
+  }
+}

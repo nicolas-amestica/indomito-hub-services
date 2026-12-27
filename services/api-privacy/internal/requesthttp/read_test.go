@@ -21,6 +21,7 @@ func TestReadHandlerRejectsUnsupportedMethod(t *testing.T) {
 	request := httptest.NewRequest(http.MethodHead, "/", nil)
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
+	assertOpenAPIResponse(t, readPath, http.MethodGet, response)
 	if response.Code != http.StatusMethodNotAllowed || response.Header().Get("Allow") != http.MethodGet ||
 		response.Header().Get("Cache-Control") != "no-store" || response.Body.Len() != 0 {
 		t.Fatal("unexpected response to unsupported method")
@@ -36,6 +37,7 @@ func TestReadHandlerSanitizesUnexpectedError(t *testing.T) {
 	request := httptest.NewRequestWithContext(WithReadSession(context.Background(), session), http.MethodGet, "/", nil)
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
+	assertOpenAPIResponse(t, readPath, http.MethodGet, response)
 
 	var envelope struct {
 		Code privacy.Code `json:"code"`

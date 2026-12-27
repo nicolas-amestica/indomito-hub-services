@@ -30,14 +30,15 @@ func TestConsentHTTPContract(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			ctx := WithConsentAttempt(context.Background(), session, op)
-			for _, tc := range []struct {
+			type testCase struct {
 				name, method, media, body string
 				ctx                       context.Context
 				applyErr                  error
 				status                    int
 				code                      privacy.Code
 				calls                     int
-			}{
+			}
+			cases := []testCase{
 				{"success", "POST", "application/json; charset=UTF-8", body, ctx, nil, 200, "", 1},
 				{"method", "GET", "application/json", body, ctx, nil, 405, "", 0},
 				{"missing attempt", "POST", "application/json", body, context.Background(), nil, 401, privacy.Unauthorized, 0},
@@ -49,7 +50,24 @@ func TestConsentHTTPContract(t *testing.T) {
 				{"body operation", "POST", "application/json", strings.TrimSuffix(body, "}") + `,"operationID":"untrusted"}`, ctx, nil, 400, privacy.Invalid, 0},
 				{"wrapped conflict", "POST", "application/json", body, ctx, fmt.Errorf("private-value: %w", privacy.Conflict), 409, privacy.Conflict, 1},
 				{"untyped failure", "POST", "application/json", body, ctx, errors.New("private-value"), 500, privacy.Internal, 1},
-			} {
+			}
+			for _, suffix := range []string{".0", "e0"} {
+				expectedVersion := `"expectedVersion":1`
+				if grant {
+					expectedVersion = `"expectedVersion":0`
+					cases = append(cases, testCase{
+						name: "policy version with " + suffix, method: "POST", media: "application/json",
+						body: strings.Replace(body, `"policyVersion":1`, `"policyVersion":1`+suffix, 1),
+						ctx:  ctx, status: 400, code: privacy.Invalid,
+					})
+				}
+				cases = append(cases, testCase{
+					name: "expected version with " + suffix, method: "POST", media: "application/json",
+					body: strings.Replace(body, expectedVersion, expectedVersion+suffix, 1),
+					ctx:  ctx, status: 400, code: privacy.Invalid,
+				})
+			}
+			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
 					calls := 0
 					var correlation privacy.Correlation
@@ -86,12 +104,17 @@ func TestConsentHTTPContract(t *testing.T) {
 					req.Header.Set("X-Correlation-Id", "untrusted")
 					res := httptest.NewRecorder()
 					handler.ServeHTTP(res, req)
+					path := revokePath
+					if grant {
+						path = grantPath
+					}
+					assertOpenAPIResponse(t, path, http.MethodPost, res)
 					if calls != tc.calls || res.Code != tc.status || res.Header().Get("Cache-Control") != "no-store" {
 						t.Fatalf("response status %d, apply calls %d", res.Code, calls)
 					}
 					if tc.status == http.StatusMethodNotAllowed {
 						if res.Header().Get("Allow") != http.MethodPost || res.Body.Len() != 0 {
-							t.Fatal("unexpected method rejection")
+							t.Fatal("unexpected method testCase")
 						}
 						return
 					}
@@ -108,6 +131,7 @@ func TestConsentHTTPContract(t *testing.T) {
 						}
 						return
 					}
+					assertOpenAPIRequest(t, path, tc.body)
 					want := fmt.Sprintf(`{"id":%q,"purpose":%q,"policyVersion":1,"version":%d,"active":%t,"updatedAt":"1970-01-01T00:00:00Z"}`, id, grantInput.Purpose, version, grant)
 					if res.Body.String() != want {
 						t.Fatal("unexpected consent projection")
