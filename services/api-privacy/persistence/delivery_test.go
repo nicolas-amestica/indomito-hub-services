@@ -25,6 +25,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"ind-hub-api-gox-sls-pri-gh/libs/privacy"
 	"ind-hub-api-gox-sls-pri-gh/services/api-privacy/domain"
+	"ind-hub-api-gox-sls-pri-gh/services/api-privacy/internal/requesthttp"
 )
 
 type deliveryFixture struct {
@@ -732,12 +733,11 @@ func TestDynamoDBLocalCloseDelivery(t *testing.T) {
 			}
 
 			op, correlation := ref(), privacy.NewCorrelation()
-			assertBlocked := func() {
+			assertUnchanged := func(t *testing.T) {
 				t.Helper()
-				view, err := store.ApplyTransition(ctx, current.ID, current.AssignedTo, op, input, correlation)
-				if err != privacy.Conflict || view != (domain.RequestView{}) || !reflect.DeepEqual(get(caseKey), row) ||
+				if !reflect.DeepEqual(get(caseKey), row) ||
 					len(get(key(f.pk, "TRANSITION_RESULT#6"))) != 0 {
-					t.Fatalf("CLOSE returned a view or changed durable state: %v", err)
+					t.Fatal("CLOSE changed durable state")
 				}
 				outbox, err := client.Query(ctx, &dynamodb.QueryInput{
 					TableName: &table, ConsistentRead: aws.Bool(true), KeyConditionExpression: aws.String("PK = :pk"),
@@ -746,6 +746,14 @@ func TestDynamoDBLocalCloseDelivery(t *testing.T) {
 				if err != nil || len(outbox.Items) != 0 {
 					t.Fatalf("CLOSE populated the outbox: %v", err)
 				}
+			}
+			assertBlocked := func() {
+				t.Helper()
+				view, err := store.ApplyTransition(ctx, current.ID, current.AssignedTo, op, input, correlation)
+				if err != privacy.Conflict || view != (domain.RequestView{}) {
+					t.Fatalf("CLOSE returned a view or unexpected error: %v", err)
+				}
+				assertUnchanged(t)
 			}
 			next := current
 			next.State, next.Version, next.UpdatedAt = privacy.Closed, current.Version+1, f.now
@@ -779,11 +787,45 @@ func TestDynamoDBLocalCloseDelivery(t *testing.T) {
 					t.Fatal("expected the replaced row to fail its predicate")
 				}
 			}
+			t.Run("HTTP CLOSE", func(t *testing.T) {
+				body, err := json.Marshal(input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				samples := 0
+				clockErr := errors.New("synthetic clock failure")
+				httpStore, err := NewDynamoDBWithTransitionTime(client, table, func(context.Context) (time.Time, time.Time, error) {
+					// CLOSE samples time after validating coverage and delivery evidence.
+					samples++
+					return f.now, f.now, clockErr
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				handler := requesthttp.NewTransitionHandler(httpStore.ApplyTransition)
+				post := func(code privacy.Code) {
+					t.Helper()
+					samples = 0
+					req := httptest.NewRequestWithContext(requesthttp.WithTransitionAttempt(ctx, current.AssignedTo, op),
+						http.MethodPost, "/", strings.NewReader(string(body)))
+					req.SetPathValue("id", string(current.ID))
+					req.Header.Set("Content-Type", "application/json")
+					response := httptest.NewRecorder()
+					handler.ServeHTTP(response, req)
+					assertPrivacyHTTPError(t, response, code)
+					if samples != 1 {
+						t.Fatalf("expected one delivery time sample during CLOSE, got %d", samples)
+					}
+					assertUnchanged(t)
+				}
+				post(privacy.Unavailable)
+				clockErr = nil
+				post(privacy.Conflict)
+			})
 			eligible, err := prepare()
 			if err != nil {
 				t.Fatal(err)
 			}
-			assertBlocked()
 			if err := commitClose(eligible); err != nil {
 				t.Fatal(err)
 			}

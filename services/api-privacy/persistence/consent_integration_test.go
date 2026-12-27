@@ -4,6 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"ind-hub-api-gox-sls-pri-gh/libs/privacy"
 	"ind-hub-api-gox-sls-pri-gh/services/api-privacy/domain"
+	"ind-hub-api-gox-sls-pri-gh/services/api-privacy/internal/requesthttp"
 )
 
 type consentTestClient struct {
@@ -433,5 +439,118 @@ func TestDynamoDBLocalConsent(t *testing.T) {
 	})
 	if err != nil || len(out.Items) != 4 {
 		t.Fatalf("expected one outbox event per successful change: %v", err)
+	}
+
+	t.Run("HTTP", func(t *testing.T) {
+		grantHandler := requesthttp.NewGrantConsentHandler(store.GrantConsent)
+		revokeHandler := requesthttp.NewRevokeConsentHandler(store.RevokeConsent)
+		grantOp, revokeOp := ref(), ref()
+		grantJSON := fmt.Sprintf(`{"subjectRef":%q,"purpose":%q,"policyVersion":2,"expectedVersion":3}`, subject, input.Purpose)
+		revokeJSON := `{"expectedVersion":4}`
+		post := func(handler http.Handler, sess domain.ReadSession, op privacy.Ref, body string) *httptest.ResponseRecorder {
+			t.Helper()
+			req := httptest.NewRequestWithContext(requesthttp.WithConsentAttempt(ctx, sess, op),
+				http.MethodPost, "/", strings.NewReader(body))
+			req.SetPathValue("id", string(next.ID))
+			req.Header.Set("Content-Type", "application/json")
+			// Untrusted headers cannot replace the attested attempt.
+			req.Header.Set("Idempotency-Key", string(ref()))
+			req.Header.Set("X-Correlation-Id", "untrusted")
+			req.Header.Set("X-Actor", string(actor))
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, req)
+			return response
+		}
+		assertSuccess := func(response *httptest.ResponseRecorder, version uint64, active bool) {
+			t.Helper()
+			want := domain.ConsentView{ID: next.ID, Purpose: input.Purpose, PolicyVersion: 2,
+				Version: version, Active: active, UpdatedAt: now}
+			body, err := json.Marshal(want)
+			if err != nil || response.Code != http.StatusOK || response.Body.String() != string(body) ||
+				response.Header().Get("Cache-Control") != "no-store" ||
+				response.Header().Get("Content-Type") != "application/json" ||
+				!validOpaqueRef(privacy.Ref(response.Header().Get("X-Correlation-Id"))) {
+				t.Fatalf("unexpected consent response (status %d)", response.Code)
+			}
+		}
+		assertSuccess(post(grantHandler, session, grantOp, grantJSON), 4, true)
+		assertSuccess(post(grantHandler, session, grantOp, grantJSON), 4, true)
+		forged := session
+		forged.Actor = self.Actor
+		operator := session
+		operator.ID = ref()
+		operator.Kind = domain.ReadOperator
+		operatorCredential := key("READ_SESSION#"+string(operator.ID), "CURRENT")
+		operatorCredential["actor"], operatorCredential["kind"] = credential["actor"], stringValue(string(operator.Kind))
+		operatorCredential["version"], operatorCredential["expiresAt"] = credential["version"], credential["expiresAt"]
+		put(operatorCredential)
+		expired := session
+		expired.ID = ref()
+		expiredCredential := key("READ_SESSION#"+string(expired.ID), "CURRENT")
+		expiredCredential["actor"], expiredCredential["kind"] = credential["actor"], credential["kind"]
+		expiredCredential["version"], expiredCredential["expiresAt"] = number(expired.Version), timestamp(now)
+		put(expiredCredential)
+		for _, tc := range []struct {
+			name    string
+			handler http.Handler
+			session domain.ReadSession
+			body    string
+			code    privacy.Code
+			op      privacy.Ref
+		}{
+			{"unrelated grant", grantHandler, self, grantJSON, privacy.NotFound, ref()},
+			{"unrelated revocation", revokeHandler, self, revokeJSON, privacy.NotFound, ref()},
+			{"mismatched session", revokeHandler, forged, revokeJSON, privacy.Unauthorized, ref()},
+			{"expired grant session", grantHandler, expired, grantJSON, privacy.Unauthorized, ref()},
+			{"expired revocation session", revokeHandler, expired, revokeJSON, privacy.Unauthorized, ref()},
+			{"operator grant session", grantHandler, operator, grantJSON, privacy.Forbidden, ref()},
+			{"operator revocation session", revokeHandler, operator, revokeJSON, privacy.Forbidden, ref()},
+			{"body impersonation", grantHandler, session, strings.TrimSuffix(grantJSON, "}") + fmt.Sprintf(`,"actor":%q}`, self.Actor), privacy.Invalid, ref()},
+			{"stale grant", grantHandler, session, grantJSON, privacy.Conflict, ref()},
+			{"stale revocation", revokeHandler, session, `{"expectedVersion":3}`, privacy.Conflict, ref()},
+			{"grant ID reused for revocation", revokeHandler, session, revokeJSON, privacy.Conflict, grantOp},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				before := get(headKey)
+				decisionKey := key(text(headKey, "PK"), "DECISION#"+string(input.Purpose))
+				decision := get(decisionKey)
+				evidenceKey := key("CONSENT_OPERATION#"+string(tc.op), "EVIDENCE")
+				evidence := get(evidenceKey)
+				assertPrivacyHTTPError(t, post(tc.handler, tc.session, tc.op, tc.body), tc.code)
+				if !reflect.DeepEqual(get(headKey), before) || !reflect.DeepEqual(get(decisionKey), decision) ||
+					!reflect.DeepEqual(get(evidenceKey), evidence) {
+					t.Fatal("rejected command changed consent state")
+				}
+			})
+		}
+		assertSuccess(post(revokeHandler, session, revokeOp, revokeJSON), 5, false)
+		assertSuccess(post(revokeHandler, session, revokeOp, revokeJSON), 5, false)
+		assertSuccess(post(grantHandler, session, grantOp, grantJSON), 4, true)
+		out, err := client.Query(ctx, &dynamodb.QueryInput{
+			TableName: &table, ConsistentRead: aws.Bool(true), KeyConditionExpression: aws.String("PK = :pk"),
+			ExpressionAttributeValues: item{":pk": stringValue("OUTBOX#PRIVACY")},
+		})
+		if err != nil || len(out.Items) != 6 {
+			t.Fatalf("expected outbox additions only for the two HTTP mutations: %v", err)
+		}
+	})
+}
+
+func assertPrivacyHTTPError(t *testing.T, response *httptest.ResponseRecorder, code privacy.Code) {
+	t.Helper()
+	correlation := privacy.Ref(response.Header().Get("X-Correlation-Id"))
+	var envelope struct {
+		Code    privacy.Code    `json:"code"`
+		Message string          `json:"message"`
+		Details json.RawMessage `json:"details"`
+		TraceID privacy.Ref     `json:"traceId"`
+	}
+	decoder := json.NewDecoder(response.Body)
+	decoder.DisallowUnknownFields()
+	if response.Code != code.HTTPStatus() || response.Header().Get("Cache-Control") != "no-store" ||
+		response.Header().Get("Content-Type") != "application/json" || !validOpaqueRef(correlation) ||
+		decoder.Decode(&envelope) != nil || envelope.Code != code || envelope.Message == "" ||
+		string(envelope.Details) != "{}" || envelope.TraceID != correlation || decoder.Decode(new(any)) != io.EOF {
+		t.Fatalf("invalid canonical HTTP response for %s (status %d)", code, response.Code)
 	}
 }
