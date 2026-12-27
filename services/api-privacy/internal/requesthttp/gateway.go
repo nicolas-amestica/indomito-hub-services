@@ -101,6 +101,10 @@ func serveGateway(ctx context.Context, event events.APIGatewayV2HTTPRequest, rou
 			fail(privacy.NotFound)
 			return
 		}
+		if route.method == http.MethodGet && event.Body != "" {
+			fail(privacy.Invalid)
+			return
+		}
 
 		if route.access != gatewayPublic && resolve == nil {
 			fail(privacy.Unauthorized)
@@ -120,7 +124,12 @@ func serveGateway(ctx context.Context, event events.APIGatewayV2HTTPRequest, rou
 			return
 		}
 		if route.access != gatewayPublic {
-			identity, err := resolve(ctx, event.RequestContext.Authorizer, key, id)
+			authorizer := event.RequestContext.Authorizer
+			if !hasPrivacyIngress(authorizer) {
+				fail(privacy.Unauthorized)
+				return
+			}
+			identity, err := resolve(ctx, authorizer, key, id)
 			switch {
 			case err != nil:
 				fail(privacy.Unauthorized)
@@ -139,10 +148,6 @@ func serveGateway(ctx context.Context, event events.APIGatewayV2HTTPRequest, rou
 
 		if route.handler == nil {
 			fail(privacy.Internal)
-			return
-		}
-		if route.method == http.MethodGet && event.Body != "" {
-			fail(privacy.Invalid)
 			return
 		}
 		body, code := gatewayBody(event)
@@ -168,6 +173,20 @@ func serveGateway(ctx context.Context, event events.APIGatewayV2HTTPRequest, rou
 		return
 	}
 	fail(privacy.NotFound)
+}
+
+func hasPrivacyIngress(authorizer *events.APIGatewayV2HTTPRequestContextAuthorizerDescription) bool {
+	if authorizer == nil || len(authorizer.Lambda) == 0 {
+		return false
+	}
+	// Los campos administrativos de IAM no acreditan una sesión de privacidad.
+	// El resolvedor valida el contexto restante según su propio contrato.
+	for _, field := range [...]string{"userId", "email", "rut", "profileCode"} {
+		if _, present := authorizer.Lambda[field]; present {
+			return false
+		}
+	}
+	return true
 }
 
 func (route gatewayRoute) match(path string) (privacy.Ref, bool) {
