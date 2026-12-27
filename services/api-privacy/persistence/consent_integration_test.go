@@ -461,7 +461,7 @@ func TestDynamoDBLocalConsent(t *testing.T) {
 			handler.ServeHTTP(response, req)
 			return response
 		}
-		assertSuccess := func(response *httptest.ResponseRecorder, version uint64, active bool) {
+		assertSuccess := func(t *testing.T, response *httptest.ResponseRecorder, version uint64, active bool) {
 			t.Helper()
 			want := domain.ConsentView{ID: next.ID, Purpose: input.Purpose, PolicyVersion: 2,
 				Version: version, Active: active, UpdatedAt: now}
@@ -473,8 +473,8 @@ func TestDynamoDBLocalConsent(t *testing.T) {
 				t.Fatalf("unexpected consent response (status %d)", response.Code)
 			}
 		}
-		assertSuccess(post(grantHandler, session, grantOp, grantJSON), 4, true)
-		assertSuccess(post(grantHandler, session, grantOp, grantJSON), 4, true)
+		assertSuccess(t, post(grantHandler, session, grantOp, grantJSON), 4, true)
+		assertSuccess(t, post(grantHandler, session, grantOp, grantJSON), 4, true)
 		forged := session
 		forged.Actor = self.Actor
 		operator := session
@@ -523,9 +523,9 @@ func TestDynamoDBLocalConsent(t *testing.T) {
 				}
 			})
 		}
-		assertSuccess(post(revokeHandler, session, revokeOp, revokeJSON), 5, false)
-		assertSuccess(post(revokeHandler, session, revokeOp, revokeJSON), 5, false)
-		assertSuccess(post(grantHandler, session, grantOp, grantJSON), 4, true)
+		assertSuccess(t, post(revokeHandler, session, revokeOp, revokeJSON), 5, false)
+		assertSuccess(t, post(revokeHandler, session, revokeOp, revokeJSON), 5, false)
+		assertSuccess(t, post(grantHandler, session, grantOp, grantJSON), 4, true)
 		out, err := client.Query(ctx, &dynamodb.QueryInput{
 			TableName: &table, ConsistentRead: aws.Bool(true), KeyConditionExpression: aws.String("PK = :pk"),
 			ExpressionAttributeValues: item{":pk": stringValue("OUTBOX#PRIVACY")},
@@ -533,6 +533,79 @@ func TestDynamoDBLocalConsent(t *testing.T) {
 		if err != nil || len(out.Items) != 6 {
 			t.Fatalf("expected outbox additions only for the two HTTP mutations: %v", err)
 		}
+
+		t.Run("Gateway", func(t *testing.T) {
+			const grantPath = "/privacidad/consentimientos"
+			handle := store.NewGatewayHandler(nil)
+			for _, tc := range []struct {
+				name, path, route, body string
+				resource                privacy.Ref
+				version                 uint64
+				active                  bool
+			}{
+				{"grant", grantPath, "POST " + grantPath,
+					fmt.Sprintf(`{"subjectRef":%q,"purpose":%q,"policyVersion":2,"expectedVersion":5}`, subject, input.Purpose),
+					"", 6, true},
+				{"revoke", grantPath + "/" + string(next.ID) + "/revocaciones", "POST " + grantPath + "/{id}/revocaciones",
+					`{"expectedVersion":6}`, next.ID, 7, false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					op := ref()
+					addGrant := func(sess domain.ReadSession, resource privacy.Ref, operation privacy.Ref) privacy.Ref {
+						t.Helper()
+						id := ref()
+						row := gatewayGrantRow(id, sess.ID, sess.Actor, resource, string(sess.Kind), tc.route, now.Add(time.Hour))
+						row["operationId"] = stringValue(string(operation))
+						put(row)
+						return id
+					}
+					post := func(grant privacy.Ref) *httptest.ResponseRecorder {
+						t.Helper()
+						event := gatewayGrantEvent(http.MethodPost, tc.path, tc.route, grant)
+						event.Body = tc.body
+						event.Headers = map[string]string{"Content-Type": "application/json", "Idempotency-Key": string(ref())}
+						result, err := handle(ctx, event)
+						if err != nil {
+							t.Fatal(err)
+						}
+						response := httptest.NewRecorder()
+						for name, value := range result.Headers {
+							response.Header().Set(name, value)
+						}
+						response.WriteHeader(result.StatusCode)
+						response.Body.WriteString(result.Body)
+						return response
+					}
+
+					before := get(headKey)
+					assertPrivacyHTTPError(t, post(addGrant(operator, tc.resource, ref())), privacy.Unauthorized)
+					assertPrivacyHTTPError(t, post(addGrant(session, ref(), ref())), privacy.Unauthorized)
+					if !reflect.DeepEqual(before, get(headKey)) {
+						t.Fatal("rejected Gateway commands changed the consent head")
+					}
+
+					grant := addGrant(session, tc.resource, op)
+					assertSuccess(t, post(grant), tc.version, tc.active)
+					evidenceKey := key("CONSENT_OPERATION#"+string(op), "EVIDENCE")
+					evidence := get(evidenceKey)
+					committed := get(headKey)
+					if len(evidence) == 0 {
+						t.Fatal("missing evidence for the trusted operation ID")
+					}
+					assertSuccess(t, post(grant), tc.version, tc.active)
+					if !reflect.DeepEqual(evidence, get(evidenceKey)) || !reflect.DeepEqual(committed, get(headKey)) {
+						t.Fatal("Gateway retry changed consent state or evidence")
+					}
+				})
+			}
+			events, err := client.Query(ctx, &dynamodb.QueryInput{
+				TableName: &table, ConsistentRead: aws.Bool(true), KeyConditionExpression: aws.String("PK = :pk"),
+				ExpressionAttributeValues: item{":pk": stringValue("OUTBOX#PRIVACY")},
+			})
+			if err != nil || len(events.Items) != len(out.Items)+2 {
+				t.Fatalf("expected one outbox event per Gateway consent mutation: %v", err)
+			}
+		})
 	})
 }
 

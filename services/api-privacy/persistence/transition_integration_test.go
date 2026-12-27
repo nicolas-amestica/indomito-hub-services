@@ -551,6 +551,58 @@ func TestDynamoDBLocalTransitions(t *testing.T) {
 		}
 		return rows.Items
 	}
+	t.Run("Gateway grant retries", func(t *testing.T) {
+		c := intake(false)
+		initialEvents := outbox(t)
+		const route = "POST /privacidad/solicitudes/{id}/transiciones"
+		grant := ref()
+		row := gatewayGrantRow(grant, session.ID, actor, c.id, string(session.Kind), route, now.Add(time.Hour))
+		row["operationId"] = stringValue(string(ref()))
+		put(row)
+		event := gatewayGrantEvent(http.MethodPost, "/privacidad/solicitudes/"+string(c.id)+"/transiciones", route, grant)
+		event.Headers = map[string]string{"Content-Type": "application/json"}
+		command := inputFor(c, domain.BeginVerification, 1)
+		setBody := func(input domain.TransitionInput) {
+			t.Helper()
+			body, err := json.Marshal(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			event.Body = string(body)
+		}
+		handle := store.NewGatewayHandler(svc)
+		call := func(want int) domain.RequestView {
+			t.Helper()
+			response, err := handle(ctx, event)
+			if err != nil || response.StatusCode != want {
+				t.Fatalf("Gateway status = %d, want %d, error = %v", response.StatusCode, want, err)
+			}
+			var view domain.RequestView
+			if want == http.StatusOK && json.Unmarshal([]byte(response.Body), &view) != nil {
+				t.Fatal("invalid transition projection")
+			}
+			return view
+		}
+		setBody(command)
+		first, retry := call(http.StatusOK), call(http.StatusOK)
+		if first.Version != 2 || first.State != privacy.Verifying || !reflect.DeepEqual(first, retry) {
+			t.Fatal("retry did not return the original transition")
+		}
+		changed := command
+		changed.EvidenceRef = ref()
+		setBody(changed)
+		call(http.StatusConflict)
+		row["status"] = stringValue("REVOKED")
+		put(row)
+		setBody(command)
+		call(http.StatusUnauthorized)
+		if version := unsigned(get(key(c.pk, "CASE")), "version"); version != 2 {
+			t.Fatalf("retries changed the case version to %d", version)
+		}
+		if events := outbox(t); len(events) != len(initialEvents)+1 {
+			t.Fatal("expected exactly one transition event after Gateway retries")
+		}
+	})
 	t.Run("HTTP contract", func(t *testing.T) {
 		c := intake(false)
 		begin := inputFor(c, domain.BeginVerification, 1)
