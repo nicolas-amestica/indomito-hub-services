@@ -1,6 +1,7 @@
 package persistence
 
 import (
+	"context"
 	"crypto/sha256"
 	"net/http"
 	"net/http/httptest"
@@ -8,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	lambdaevents "github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
@@ -18,6 +20,42 @@ import (
 )
 
 func TestDynamoDBLocalIntakeHTTP(t *testing.T) {
+	testDynamoDBLocalIntakeTransport(t, func(ctx context.Context, handler http.Handler, key, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body)).WithContext(ctx)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", key)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		return response
+	})
+}
+
+func TestDynamoDBLocalIntakeGateway(t *testing.T) {
+	testDynamoDBLocalIntakeTransport(t, func(ctx context.Context, handler http.Handler, key, body string) *httptest.ResponseRecorder {
+		const path = "/privacidad/solicitudes"
+		handle := requesthttp.NewGatewayHandler(requesthttp.GatewayHandlers{Intake: handler}, nil)
+		event := lambdaevents.APIGatewayV2HTTPRequest{
+			Version: "2.0", RouteKey: "POST " + path, RawPath: path, Body: body,
+			Headers: map[string]string{"content-type": "application/json", "idempotency-key": key},
+		}
+		event.RequestContext.HTTP.Method = http.MethodPost
+		event.RequestContext.HTTP.Path = path
+		result, err := handle(ctx, event)
+		if err != nil || result.IsBase64Encoded {
+			t.Fatal("expected a plain Gateway response")
+		}
+		response := httptest.NewRecorder()
+		for name, value := range result.Headers {
+			response.Header().Set(name, value)
+		}
+		response.WriteHeader(result.StatusCode)
+		response.Body.WriteString(result.Body)
+		return response
+	})
+}
+
+func testDynamoDBLocalIntakeTransport(t *testing.T, send func(context.Context, http.Handler, string, string) *httptest.ResponseRecorder) {
+	t.Helper()
 	ctx, client, table := localDynamoTable(t)
 	store, err := NewDynamoDB(client, table)
 	if err != nil {
@@ -40,12 +78,7 @@ func TestDynamoDBLocalIntakeHTTP(t *testing.T) {
 	rejectedKey := "v1_" + keyID.String()
 
 	post := func(key, body string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body)).WithContext(ctx)
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Idempotency-Key", key)
-		response := httptest.NewRecorder()
-		handler.ServeHTTP(response, req)
-		return response
+		return send(ctx, handler, key, body)
 	}
 	const original = `{"right":"ACCESS","contactChannel":"EMAIL","contactValue":"synthetic@example.test"}`
 	first := post(rawKey, original)
