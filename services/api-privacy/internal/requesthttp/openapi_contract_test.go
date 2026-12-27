@@ -18,9 +18,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/aws/aws-lambda-go/events"
 	"ind-hub-api-gox-sls-pri-gh/libs/privacy"
 	"ind-hub-api-gox-sls-pri-gh/services/api-privacy/domain"
-	"ind-hub-api-gox-sls-pri-gh/services/api-privacy/persistence"
 )
 
 const (
@@ -407,28 +407,34 @@ func assertOpenAPIParameterRejected(t *testing.T, path, method, name, value stri
 	t.Fatalf("undocumented parameter %s", name)
 }
 
-// The actual transition service rejects an invalid ID before reading storage.
 func TestOpenAPITransitionRejectsInvalidPathID(t *testing.T) {
-	store, err := persistence.NewDynamoDB(struct{ persistence.DynamoClient }{}, "synthetic")
-	if err != nil {
-		t.Fatal(err)
-	}
 	ref := privacy.NewCorrelation().ID()
 	body := `{"type":"BEGIN_VERIFICATION","expectedVersion":1,"evidenceRef":"` + string(ref) + `"}`
 	assertOpenAPIRequest(t, transitionPath, body)
-	handler := NewTransitionHandler(store.ApplyTransition)
+	handler := NewGatewayHandler(GatewayHandlers{}, func(context.Context, *events.APIGatewayV2HTTPRequestContextAuthorizerDescription, string, privacy.Ref) (GatewayIdentity, error) {
+		t.Fatal("invalid path reached the resolver")
+		return GatewayIdentity{}, privacy.Internal
+	})
 	for _, id := range []string{"invalid", "00000000000000000000000000", "01arz3ndektsv4rrffq69g5fav"} {
 		t.Run(id, func(t *testing.T) {
 			assertOpenAPIParameterRejected(t, transitionPath, "post", "id", id)
-			ctx := WithTransitionAttempt(context.Background(), ref, ref)
-			req := httptest.NewRequestWithContext(ctx, http.MethodPost, intakePath+"/"+id+"/transiciones", strings.NewReader(body))
-			req.SetPathValue("id", id)
-			req.Header.Set("Content-Type", "application/json")
-			res := httptest.NewRecorder()
-			handler.ServeHTTP(res, req)
-			if res.Code != http.StatusNotFound {
-				t.Fatalf("invalid ID returned %d, want 404", res.Code)
+			path := intakePath + "/" + id + "/transiciones"
+			event := events.APIGatewayV2HTTPRequest{
+				Version: "2.0", RawPath: path, Body: body,
+				RequestContext: events.APIGatewayV2HTTPRequestContext{
+					HTTP: events.APIGatewayV2HTTPRequestContextHTTPDescription{Method: http.MethodPost, Path: path},
+				},
 			}
+			response, err := handler(context.Background(), event)
+			if err != nil || response.StatusCode != http.StatusNotFound {
+				t.Fatalf("invalid ID returned %d, want 404, error = %v", response.StatusCode, err)
+			}
+			res := httptest.NewRecorder()
+			for name, value := range response.Headers {
+				res.Header().Set(name, value)
+			}
+			res.WriteHeader(response.StatusCode)
+			_, _ = res.WriteString(response.Body)
 			assertOpenAPIResponse(t, transitionPath, http.MethodPost, res)
 		})
 	}

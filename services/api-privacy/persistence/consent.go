@@ -120,7 +120,7 @@ func (d *DynamoDB) readConsent(ctx context.Context, session domain.ReadSession, 
 		return state, err
 	}
 	sessionKey := key("READ_SESSION#"+string(session.ID), "CURRENT")
-	rows, sample, err := d.consentSnapshot(ctx, sessionKey)
+	rows, sample, err := d.timedSnapshot(ctx, sessionKey)
 	if err != nil {
 		return state, err
 	}
@@ -166,7 +166,7 @@ func (d *DynamoDB) readConsent(ctx context.Context, session domain.ReadSession, 
 	state.query = privacy.AuthorityQuery{Actor: session.Actor, Scope: privacy.Scope{Subject: subject, Trip: trip}, Purpose: purpose}
 	authorityKey := transitionAuthorityKey(domain.RequestSnapshot{Claimant: session.Actor, Scope: state.query.Scope})
 	state.operation = key("CONSENT_OPERATION#"+string(operationID), "EVIDENCE")
-	rows, state.sample, err = d.consentSnapshot(ctx, sessionKey, scopeKey, authorityKey, headKey, targetKey, state.operation)
+	rows, state.sample, err = d.timedSnapshot(ctx, sessionKey, scopeKey, authorityKey, headKey, targetKey, state.operation)
 	if err != nil {
 		return state, err
 	}
@@ -256,7 +256,7 @@ func checkConsentSession(row item, session domain.ReadSession, sample transition
 	return nil
 }
 
-func (d *DynamoDB) consentSnapshot(ctx context.Context, keys ...item) ([]item, transitionTimeSample, error) {
+func (d *DynamoDB) timedSnapshot(ctx context.Context, keys ...item) ([]item, transitionTimeSample, error) {
 	var sample transitionTimeSample
 	client, ok := d.client.(requestReadClient)
 	if !ok {
