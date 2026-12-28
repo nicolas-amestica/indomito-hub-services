@@ -20,10 +20,12 @@ import (
 )
 
 func TestDynamoDBLocalIntakeHTTP(t *testing.T) {
-	testDynamoDBLocalIntakeTransport(t, func(ctx context.Context, handler http.Handler, key, body string) *httptest.ResponseRecorder {
+	testDynamoDBLocalIntakeTransport(t, func(t *testing.T, ctx context.Context, handler http.Handler, key, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body)).WithContext(ctx)
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Idempotency-Key", key)
+		if key != "" {
+			req.Header.Set("Idempotency-Key", key)
+		}
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, req)
 		return response
@@ -31,22 +33,28 @@ func TestDynamoDBLocalIntakeHTTP(t *testing.T) {
 }
 
 func TestDynamoDBLocalIntakeGateway(t *testing.T) {
-	testDynamoDBLocalIntakeTransport(t, func(ctx context.Context, handler http.Handler, key, body string) *httptest.ResponseRecorder {
+	testDynamoDBLocalIntakeTransport(t, func(t *testing.T, ctx context.Context, handler http.Handler, key, body string) *httptest.ResponseRecorder {
 		const path = "/privacidad/solicitudes"
 		handle := requesthttp.NewGatewayHandler(requesthttp.GatewayHandlers{Intake: handler}, nil)
 		event := lambdaevents.APIGatewayV2HTTPRequest{
 			Version: "2.0", RouteKey: "POST " + path, RawPath: path, Body: body,
-			Headers: map[string]string{"content-type": "application/json", "idempotency-key": key},
+			Headers: map[string]string{"content-type": "application/json"},
+		}
+		if key != "" {
+			event.Headers["idempotency-key"] = key
 		}
 		event.RequestContext.HTTP.Method = http.MethodPost
 		event.RequestContext.HTTP.Path = path
 		result, err := handle(ctx, event)
 		if err != nil || result.IsBase64Encoded {
-			t.Fatal("expected a plain Gateway response")
+			t.Error("expected a plain Gateway response")
 		}
 		response := httptest.NewRecorder()
 		for name, value := range result.Headers {
-			response.Header().Set(name, value)
+			response.Header().Add(name, value)
+		}
+		for _, cookie := range result.Cookies {
+			response.Header().Add("Set-Cookie", cookie)
 		}
 		response.WriteHeader(result.StatusCode)
 		response.Body.WriteString(result.Body)
@@ -54,8 +62,14 @@ func TestDynamoDBLocalIntakeGateway(t *testing.T) {
 	})
 }
 
-func testDynamoDBLocalIntakeTransport(t *testing.T, send func(context.Context, http.Handler, string, string) *httptest.ResponseRecorder) {
+func testDynamoDBLocalIntakeTransport(t *testing.T, send intakeTransport) {
 	t.Helper()
+	t.Run("OpenAPI", func(t *testing.T) { checkIntakeOpenAPI(t, send) })
+	t.Run("T3", func(t *testing.T) { checkIntakeMatrix(t, send) })
+	t.Run("original-commit", func(t *testing.T) { checkIntakeCommit(t, send) })
+}
+
+func checkIntakeCommit(t *testing.T, send intakeTransport) {
 	ctx, client, table := localDynamoTable(t)
 	store, err := NewDynamoDB(client, table)
 	if err != nil {
@@ -78,7 +92,7 @@ func testDynamoDBLocalIntakeTransport(t *testing.T, send func(context.Context, h
 	rejectedKey := "v1_" + keyID.String()
 
 	post := func(key, body string) *httptest.ResponseRecorder {
-		return send(ctx, handler, key, body)
+		return send(t, ctx, handler, key, body)
 	}
 	const original = `{"right":"ACCESS","contactChannel":"EMAIL","contactValue":"synthetic@example.test"}`
 	first := post(rawKey, original)
