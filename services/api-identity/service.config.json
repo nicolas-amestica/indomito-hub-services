@@ -10,7 +10,9 @@
     "USERS_TABLE_NAME",
     "JWT_SIGNING_SECRET_PARAM",
     "PASSWORD_RESET_EMAIL_PARAM",
-    "PROFILE_PHOTOS_BUCKET_NAME"
+    "PROFILE_PHOTOS_BUCKET_NAME",
+    "MFA_KEY_PARAM",
+    "MFA_POLICY"
   ],
   "functions": [
     {
@@ -70,6 +72,13 @@
     {
       "name": "fn-obtener-permisos-perfil-v1",
       "entrypoint": "./cmd/fn-obtener-permisos-perfil-v1"
-    }
+    },
+    { "name": "fn-verificar-mfa-v1", "entrypoint": "./cmd/fn-verificar-mfa-v1" },
+    { "name": "fn-obtener-mfa-cuenta-v1", "entrypoint": "./cmd/fn-obtener-mfa-cuenta-v1" },
+    { "name": "fn-iniciar-mfa-cuenta-v1", "entrypoint": "./cmd/fn-iniciar-mfa-cuenta-v1" },
+    { "name": "fn-confirmar-mfa-cuenta-v1", "entrypoint": "./cmd/fn-confirmar-mfa-cuenta-v1" },
+    { "name": "fn-regenerar-codigos-mfa-v1", "entrypoint": "./cmd/fn-regenerar-codigos-mfa-v1" },
+    { "name": "fn-desactivar-mfa-cuenta-v1", "entrypoint": "./cmd/fn-desactivar-mfa-cuenta-v1" },
+    { "name": "fn-reiniciar-mfa-usuario-v1", "entrypoint": "./cmd/fn-reiniciar-mfa-usuario-v1" }
   ]
 }

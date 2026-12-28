@@ -15,6 +15,15 @@ const PROFILE_PHOTOS_BUCKET_ARN = `\${cf:${S3_STACK}.MediaBucketArn}`;
 const PROFILE_PHOTOS_BUCKET_NAME = `\${cf:${S3_STACK}.MediaBucketName}`;
 const PARAM = `/indomito/${STAGE}/auth/jwt-secret`;
 const PASSWORD_RESET_EMAIL_PARAM = `/indomito/${STAGE}/auth/password-reset-email`;
+const MFA_KEY_PARAM = `/indomito/${STAGE}/auth/mfa-encryption-key`;
+// Política de verificación en dos pasos. "optional": cada cuenta la activa desde Configuración.
+// "required": toda cuenta debe enrolarse al iniciar sesión y no puede desactivarla.
+// Pasar a "required" solo después de que los operadores tengan su TOTP activo y la clave MFA exista en SSM.
+const MFA_POLICY = "optional";
+const MFA_ISSUER = STAGE === "prd" ? "Indomito Hub" : `Indomito Hub (${STAGE})`;
+const MFA_KEY_PARAM_ARN = {
+  "Fn::Sub": `arn:\${AWS::Partition}:ssm:${REGION}:\${AWS::AccountId}:parameter${MFA_KEY_PARAM}`,
+};
 const PARAM_ARN = {
   "Fn::Sub": `arn:\${AWS::Partition}:ssm:${REGION}:\${AWS::AccountId}:parameter${PARAM}`,
 };
@@ -24,6 +33,8 @@ const PASSWORD_RESET_EMAIL_PARAM_ARN = {
 const rw = [dynamodbCrudPolicy(TABLE_ARN), ssmReadPolicy(PARAM_ARN)];
 const profilePhotoPolicies = [s3ObjectPolicy(`${PROFILE_PHOTOS_BUCKET_ARN}/profile-photos/*`)];
 const sessionPolicies = [...rw, s3ReadPolicy(`${PROFILE_PHOTOS_BUCKET_ARN}/profile-photos/*`)];
+const sessionMfaPolicies = [...sessionPolicies, ssmReadPolicy(MFA_KEY_PARAM_ARN)];
+const accountMfaPolicies = [dynamodbCrudPolicy(TABLE_ARN), ssmReadPolicy(MFA_KEY_PARAM_ARN)];
 const passwordResetPolicies = [dynamodbCrudPolicy(TABLE_ARN), ssmReadPolicy(PASSWORD_RESET_EMAIL_PARAM_ARN)];
 const endpoints: GoHttpEndpoint[] = [
   {
@@ -32,8 +43,22 @@ const endpoints: GoHttpEndpoint[] = [
     path: "/auth/login",
     public: true,
     timeout: 10,
-    policies: sessionPolicies,
+    policies: sessionMfaPolicies,
   },
+  {
+    name: "fn-verificar-mfa-v1",
+    method: "POST",
+    path: "/auth/mfa/verificar",
+    public: true,
+    timeout: 10,
+    policies: sessionMfaPolicies,
+  },
+  { name: "fn-obtener-mfa-cuenta-v1", method: "GET", path: "/auth/cuenta/mfa", timeout: 10, policies: accountMfaPolicies },
+  { name: "fn-iniciar-mfa-cuenta-v1", method: "POST", path: "/auth/cuenta/mfa/inicio", timeout: 10, policies: accountMfaPolicies },
+  { name: "fn-confirmar-mfa-cuenta-v1", method: "POST", path: "/auth/cuenta/mfa/confirmacion", timeout: 10, policies: accountMfaPolicies },
+  { name: "fn-regenerar-codigos-mfa-v1", method: "POST", path: "/auth/cuenta/mfa/codigos-recuperacion", timeout: 10, policies: accountMfaPolicies },
+  { name: "fn-desactivar-mfa-cuenta-v1", method: "POST", path: "/auth/cuenta/mfa/desactivacion", timeout: 10, policies: accountMfaPolicies },
+  { name: "fn-reiniciar-mfa-usuario-v1", method: "POST", path: "/iam/usuarios/{id}/mfa/reinicio", timeout: 10, policies: rw },
   {
     name: "fn-solicitar-recuperacion-clave-v1",
     method: "POST",
@@ -117,5 +142,13 @@ const endpoints: GoHttpEndpoint[] = [
   },
 ];
 module.exports = buildGoServiceServerless(ApiServices.Identity, endpoints, {
-  env: { USERS_TABLE_NAME: TABLE_NAME, JWT_SIGNING_SECRET_PARAM: PARAM, PASSWORD_RESET_EMAIL_PARAM, PROFILE_PHOTOS_BUCKET_NAME },
+  env: {
+    USERS_TABLE_NAME: TABLE_NAME,
+    JWT_SIGNING_SECRET_PARAM: PARAM,
+    PASSWORD_RESET_EMAIL_PARAM,
+    PROFILE_PHOTOS_BUCKET_NAME,
+    MFA_KEY_PARAM,
+    MFA_POLICY,
+    MFA_ISSUER,
+  },
 });
