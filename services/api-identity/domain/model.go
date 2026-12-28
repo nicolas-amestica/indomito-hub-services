@@ -17,7 +17,38 @@ type User struct {
 	PasswordResetHash      string `dynamodbav:"passwordResetHash,omitempty" json:"-"`
 	PasswordResetExpiresAt int64  `dynamodbav:"passwordResetExpiresAt,omitempty" json:"-"`
 	PasswordResetAttempts  int    `dynamodbav:"passwordResetAttempts,omitempty" json:"-"`
+	// MFA contiene los factores adicionales de la cuenta. Nunca se serializa al cliente.
+	MFA *UserMFA `dynamodbav:"mfa,omitempty" json:"-"`
+	// FailedLogins y LockedUntil implementan el bloqueo temporal por intentos fallidos.
+	FailedLogins int   `dynamodbav:"failedLogins,omitempty" json:"-"`
+	LockedUntil  int64 `dynamodbav:"lockedUntil,omitempty" json:"-"`
 }
+
+// UserMFA agrupa los factores de autenticación adicionales de un usuario.
+// Hoy solo existe TOTP; la estructura permite agregar otros factores sin migrar.
+type UserMFA struct {
+	TOTP *TOTPFactor `dynamodbav:"totp,omitempty"`
+	// RecoveryHashes guarda el HMAC de cada código de recuperación vigente.
+	RecoveryHashes []string `dynamodbav:"recoveryHashes,omitempty"`
+}
+
+// TOTPFactor es el factor de contraseña de un solo uso basado en tiempo (RFC 6238).
+type TOTPFactor struct {
+	// SecretEnc es el secreto activo cifrado con AES-256-GCM. Vacío mientras no se confirma.
+	SecretEnc  string `dynamodbav:"secretEnc,omitempty"`
+	EnrolledAt string `dynamodbav:"enrolledAt,omitempty"`
+	// LastStep es el último paso de 30 s aceptado; impide reutilizar un código.
+	LastStep int64 `dynamodbav:"lastStep,omitempty"`
+	// PendingSecretEnc es el secreto de una activación o cambio aún sin confirmar.
+	PendingSecretEnc string `dynamodbav:"pendingSecretEnc,omitempty"`
+	PendingExpiresAt int64  `dynamodbav:"pendingExpiresAt,omitempty"`
+}
+
+// MFAEnabled indica si el usuario tiene un TOTP confirmado y activo.
+func (u User) MFAEnabled() bool {
+	return u.MFA != nil && u.MFA.TOTP != nil && u.MFA.TOTP.SecretEnc != ""
+}
+
 type Module struct {
 	PK         string   `dynamodbav:"pk" json:"-"`
 	SK         string   `dynamodbav:"sk" json:"-"`

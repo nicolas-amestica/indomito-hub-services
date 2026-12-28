@@ -9,6 +9,7 @@ import (
 	"ind-hub-api-gox-sls-pri-gh/bootstrap"
 	"ind-hub-api-gox-sls-pri-gh/libs/awsddb"
 	"os"
+	"strings"
 	"sync"
 )
 
@@ -20,9 +21,16 @@ type App struct {
 	ResetEmailParam string
 	ProfilePhotos   profilePhotoStore
 	PhotosBucket    string
-	secretOnce      sync.Once
-	secret          string
-	secretErr       error
+	// MFAKeyParam es la ruta SSM SecureString de la clave AES-256 que cifra los secretos TOTP.
+	MFAKeyParam string
+	// MFAPolicy vale "required" u "optional". Cualquier otro valor se trata como "optional".
+	MFAPolicy string
+	// MFAIssuer es el nombre que la app autenticadora muestra junto a la cuenta.
+	MFAIssuer  string
+	keyCache   mfaKeyCache
+	secretOnce sync.Once
+	secret     string
+	secretErr  error
 }
 
 var once sync.Once
@@ -45,7 +53,11 @@ func GetApp(ctx context.Context) (*App, error) {
 			appErr = fmt.Errorf("configuracion de identidad incompleta")
 			return
 		}
-		instance = &App{DDB: awsddb.New(a), SSM: ssm.NewFromConfig(a), Table: table, SecretParam: param, ResetEmailParam: resetEmailParam, ProfilePhotos: s3.NewFromConfig(a), PhotosBucket: photosBucket}
+		issuer := strings.TrimSpace(os.Getenv("MFA_ISSUER"))
+		if issuer == "" {
+			issuer = "Indomito Hub"
+		}
+		instance = &App{DDB: awsddb.New(a), SSM: ssm.NewFromConfig(a), Table: table, SecretParam: param, ResetEmailParam: resetEmailParam, ProfilePhotos: s3.NewFromConfig(a), PhotosBucket: photosBucket, MFAKeyParam: os.Getenv("MFA_KEY_PARAM"), MFAPolicy: os.Getenv("MFA_POLICY"), MFAIssuer: issuer}
 	})
 	return instance, appErr
 }

@@ -51,6 +51,20 @@ func Handle(ctx context.Context, req events.APIGatewayV2HTTPRequest) (events.API
 	switch {
 	case method == "POST" && path == "/auth/login":
 		return login(ctx, app, req)
+	case method == "POST" && path == "/auth/mfa/verificar":
+		return verifyMFA(ctx, app, req)
+	case method == "GET" && path == "/auth/cuenta/mfa":
+		return getMFAStatus(ctx, app, req)
+	case method == "POST" && path == "/auth/cuenta/mfa/inicio":
+		return startMFASetup(ctx, app, req)
+	case method == "POST" && path == "/auth/cuenta/mfa/confirmacion":
+		return confirmMFASetup(ctx, app, req)
+	case method == "POST" && path == "/auth/cuenta/mfa/codigos-recuperacion":
+		return regenerateRecoveryCodes(ctx, app, req)
+	case method == "POST" && path == "/auth/cuenta/mfa/desactivacion":
+		return disableMFA(ctx, app, req)
+	case method == "POST" && strings.HasPrefix(path, "/iam/usuarios/") && strings.HasSuffix(path, "/mfa/reinicio"):
+		return resetUserMFA(ctx, app, req)
 	case method == "POST" && path == "/auth/recuperar-clave":
 		return requestPasswordReset(ctx, app, req)
 	case method == "POST" && path == "/auth/restablecer-clave":
@@ -141,7 +155,16 @@ func login(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) (eve
 		return fail(401, "INVALID_CREDENTIALS", "Usuario o clave incorrectos")
 	}
 	var u domain.User
-	if get(ctx, a, "USER#"+alias.UserID, "IDENTITY", &u) != nil || !u.Active || !verifyPassword(u.PasswordHash, in.Password) {
+	if get(ctx, a, "USER#"+alias.UserID, "IDENTITY", &u) != nil || !u.Active {
+		return fail(401, "INVALID_CREDENTIALS", "Usuario o clave incorrectos")
+	}
+	if isLocked(u, time.Now()) {
+		return tooManyAttempts()
+	}
+	if !verifyPassword(u.PasswordHash, in.Password) {
+		if registerAuthFailure(ctx, a, u.ID) {
+			return tooManyAttempts()
+		}
 		return fail(401, "INVALID_CREDENTIALS", "Usuario o clave incorrectos")
 	}
 	if passwordHashNeedsUpgrade(u.PasswordHash) {
@@ -155,6 +178,25 @@ func login(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) (eve
 			})
 		}
 	}
+	// Con un segundo factor pendiente no se emite sesión ni se reinicia el contador de fallas:
+	// reiniciarlo con solo acertar la clave permitiría adivinar el código sin límite.
+	step, err := beginMFAStep(ctx, a, u)
+	if err != nil {
+		return fail(500, "INTERNAL_ERROR", "No fue posible iniciar la sesión")
+	}
+	if step != nil {
+		return response(200, step)
+	}
+	clearAuthFailures(ctx, a, u.ID)
+	session, err := sessionData(ctx, a, u)
+	if err != nil {
+		return fail(500, "INTERNAL_ERROR", "No fue posible iniciar la sesión")
+	}
+	return response(200, session)
+}
+
+// sessionData arma la respuesta de una sesión abierta: token firmado, usuario y permisos efectivos.
+func sessionData(ctx context.Context, a *App, u domain.User) (map[string]any, error) {
 	type permissionsResult struct {
 		permissions []permissionView
 		err         error
@@ -178,15 +220,15 @@ func login(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) (eve
 	permissions := <-permissionsCh
 	secret := <-secretCh
 	if permissions.err != nil {
-		return fail(500, "INTERNAL_ERROR", "No fue posible cargar los permisos")
+		return nil, fmt.Errorf("cargar permisos: %w", permissions.err)
 	}
 	if secret.err != nil {
-		return fail(500, "INTERNAL_ERROR", "No fue posible iniciar la sesión")
+		return nil, secret.err
 	}
 	u.ProfilePhoto, _ = loadProfilePhoto(ctx, a, u.ID)
 	effective := effectivePermissions(permissions.permissions)
 	token := signToken(u, effective, secret.value)
-	return response(200, map[string]any{"token": token, "expiresIn": 28800, "user": u, "permissions": effective})
+	return map[string]any{"token": token, "expiresIn": 28800, "user": u, "permissions": effective}, nil
 }
 func signToken(u domain.User, ps []permissionView, secret string) string {
 	now := time.Now().Unix()
@@ -373,7 +415,7 @@ func saveUser(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) (
 	if in.Active != nil {
 		active = *in.Active
 	}
-	u := domain.User{PK: "USER#" + in.ID, SK: "IDENTITY", ID: in.ID, Name: strings.TrimSpace(in.Name), Email: strings.ToLower(strings.TrimSpace(in.Email)), RUT: strings.TrimSpace(in.RUT), PasswordHash: hash, ProfileCode: in.ProfileCode, Active: active, CreatedAt: time.Now().UTC().Format(time.RFC3339)}
+	u := domain.User{PK: "USER#" + in.ID, SK: "IDENTITY", MFA: existing.MFA, ID: in.ID, Name: strings.TrimSpace(in.Name), Email: strings.ToLower(strings.TrimSpace(in.Email)), RUT: strings.TrimSpace(in.RUT), PasswordHash: hash, ProfileCode: in.ProfileCode, Active: active, CreatedAt: time.Now().UTC().Format(time.RFC3339)}
 	if existing.ID != "" {
 		if existing.Email != u.Email {
 			_ = deleteItem(ctx, a, "LOGIN#"+domain.NormalizeLogin(existing.Email), "IDENTITY")
@@ -398,6 +440,10 @@ func saveUser(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) (
 	projection.PK = "USERS"
 	projection.SK = "USER#" + u.ID
 	projection.PasswordHash = ""
+	// La proyección es de lectura pública para IAM: nunca debe llevar factores ni bloqueos.
+	projection.MFA = nil
+	projection.FailedLogins = 0
+	projection.LockedUntil = 0
 	if e := put(ctx, a, projection); e != nil {
 		return fail(500, "INTERNAL_ERROR", "No fue posible guardar la proyección de usuario")
 	}
