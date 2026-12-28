@@ -85,13 +85,17 @@ func (d *DynamoDB) consumeAuditAcknowledgment(ctx context.Context, scope auditSc
 	if !ok {
 		return privacy.Invalid
 	}
+	return d.persistAuditAcknowledgment(ctx, scope, envelope, string(raw), nil)
+}
+
+func (d *DynamoDB) persistAuditAcknowledgment(ctx context.Context, scope auditScope, envelope auditEnvelope, raw string, source *types.ConditionCheck) error {
 	if err := scope.authorize(privacy.AuditWrite, envelope.Aggregate); err != nil {
 		return err
 	}
 
 	idKey := key("AUDIT_EVENT#"+string(envelope.ID), "V1")
 	idRow := key(text(idKey, "PK"), text(idKey, "SK"))
-	idRow["event"] = stringValue(string(raw))
+	idRow["event"] = stringValue(raw)
 	pk, sk := auditHistoryPK(envelope.Aggregate), auditPosition(envelope.Version)
 	for attempt := 0; attempt < 5; attempt++ {
 		prior, err := d.get(ctx, idKey)
@@ -99,18 +103,22 @@ func (d *DynamoDB) consumeAuditAcknowledgment(ctx context.Context, scope auditSc
 			return err
 		}
 		if len(prior) != 0 {
-			if text(prior, "event") == string(raw) {
+			if text(prior, "event") == raw {
 				return nil
 			}
 			return privacy.Conflict
 		}
 
-		writes, err := d.auditPositionWrites(ctx, envelope, string(raw), pk, sk)
+		writes, err := d.auditPositionWrites(ctx, envelope, raw, pk, sk)
 		if err != nil {
 			return err
 		}
+		writes = append(writes, d.put(idRow))
+		if source != nil {
+			writes = append(writes, types.TransactWriteItem{ConditionCheck: source})
+		}
 		_, err = d.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
-			TransactItems: append(writes, d.put(idRow)),
+			TransactItems: writes,
 		})
 		if err == nil {
 			return nil
@@ -122,9 +130,14 @@ func (d *DynamoDB) consumeAuditAcknowledgment(ctx context.Context, scope auditSc
 			return readErr
 		}
 		if len(prior) != 0 {
-			if text(prior, "event") == string(raw) {
+			if text(prior, "event") == raw {
 				return nil
 			}
+			return privacy.Conflict
+		}
+		var canceled *types.TransactionCanceledException
+		if source != nil && errors.As(err, &canceled) && len(canceled.CancellationReasons) == len(writes) &&
+			aws.ToString(canceled.CancellationReasons[len(writes)-1].Code) == "ConditionalCheckFailed" {
 			return privacy.Conflict
 		}
 		var conflict *types.TransactionConflictException
