@@ -340,3 +340,144 @@ func TestMFAIntegration_AdminResetAndUserEditKeepsMFA(t *testing.T) {
 		t.Fatal("el reinicio debe quitar el MFA")
 	}
 }
+
+func (h *mfaHarness) rawUser(id string) map[string]types.AttributeValue {
+	h.t.Helper()
+	out, err := h.app.DDB.GetItem(h.ctx, &dynamodb.GetItemInput{TableName: &h.app.Table, Key: userKey(id), ConsistentRead: aws.Bool(true)})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return out.Item
+}
+
+func (h *mfaHarness) setNumber(id, attribute string, value int64) {
+	h.t.Helper()
+	_, err := h.app.DDB.UpdateItem(h.ctx, &dynamodb.UpdateItemInput{
+		TableName: &h.app.Table, Key: userKey(id), UpdateExpression: aws.String("SET #a = :v"),
+		ExpressionAttributeNames:  map[string]string{"#a": attribute},
+		ExpressionAttributeValues: map[string]types.AttributeValue{":v": numberValue(value)},
+	})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func hasAttr(item map[string]types.AttributeValue, names ...string) bool {
+	for _, name := range names {
+		if _, ok := item[name]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func TestMFAIntegration_FailuresOutsideTheWindowDoNotAccumulate(t *testing.T) {
+	h := newMFAHarness(t, "optional")
+	h.seedUser("u1", "op@example.com", "OPE")
+	bad := map[string]string{"login": "op@example.com", "password": "clave-incorrecta-1"}
+
+	for i := 0; i < authMaxFailures-1; i++ {
+		h.call(login, "", "", bad)
+	}
+	if h.user("u1").FailedLogins != authMaxFailures-1 {
+		t.Fatalf("debían contarse %d fallos", authMaxFailures-1)
+	}
+
+	// Pasa la ventana: los fallos anteriores ya no cuentan, así que un fallo nuevo NO bloquea la cuenta.
+	h.setNumber("u1", "failedLoginsAt", time.Now().Add(-authFailureWindow-time.Minute).Unix())
+	status, _, code := h.call(login, "", "", bad)
+	wantStatus(t, "fallo tras la ventana", status, 401, code)
+	if got := h.user("u1").FailedLogins; got != 1 {
+		t.Fatalf("el contador debía reiniciarse en 1 y es %d", got)
+	}
+
+	// Un ingreso correcto limpia todos los rastros.
+	status, _, code = h.login()
+	wantStatus(t, "ingreso correcto", status, 200, code)
+	if hasAttr(h.rawUser("u1"), "failedLogins", "failedLoginsAt", "lockedUntil") {
+		t.Fatal("un ingreso correcto debe borrar contador, instante y bloqueo")
+	}
+}
+
+func TestMFAIntegration_PrunesExpiredSecurityState(t *testing.T) {
+	h := newMFAHarness(t, "optional")
+	h.seedUser("u1", "op@example.com", "OPE")
+	h.setNumber("u1", "lockedUntil", time.Now().Add(-time.Minute).Unix())
+	h.setNumber("u1", "failedLogins", 3)
+	h.setNumber("u1", "failedLoginsAt", time.Now().Add(-time.Hour).Unix())
+
+	// Un usuario con un secreto pendiente vencido y sin factor activo: el mapa mfa completo es residuo.
+	_, data, _ := h.call(startMFASetup, "u1", "", nil)
+	_ = data
+	_, err := h.app.DDB.UpdateItem(h.ctx, &dynamodb.UpdateItemInput{
+		TableName: &h.app.Table, Key: userKey("u1"), UpdateExpression: aws.String("SET #m.#t.#e = :past"),
+		ExpressionAttributeNames:  map[string]string{"#m": "mfa", "#t": "totp", "#e": "pendingExpiresAt"},
+		ExpressionAttributeValues: map[string]types.AttributeValue{":past": numberValue(time.Now().Add(-time.Minute).Unix())},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pedir el estado sin ingresar la clave también poda.
+	status, _, code := h.call(getMFAStatus, "u1", "", nil)
+	wantStatus(t, "estado", status, 200, code)
+	item := h.rawUser("u1")
+	if hasAttr(item, "lockedUntil", "failedLogins", "failedLoginsAt", "mfa") {
+		t.Fatalf("quedaron residuos vencidos: %v", item)
+	}
+	if h.user("u1").Email != "op@example.com" {
+		t.Fatal("la poda no debe tocar los datos de la cuenta")
+	}
+}
+
+func TestMFAIntegration_PruneKeepsActiveFactorAndLiveState(t *testing.T) {
+	h := newMFAHarness(t, "optional")
+	h.seedUser("u1", "op@example.com", "OPE")
+	_, data, _ := h.call(startMFASetup, "u1", "", nil)
+	status, _, code := h.call(confirmMFASetup, "u1", "", map[string]string{"code": currentCode(data["secret"].(string), 0)})
+	wantStatus(t, "activar", status, 200, code)
+
+	// Con un cambio de dispositivo vencido solo se borra el secreto pendiente; el factor activo queda intacto.
+	h.call(startMFASetup, "u1", "", nil)
+	_, err := h.app.DDB.UpdateItem(h.ctx, &dynamodb.UpdateItemInput{
+		TableName: &h.app.Table, Key: userKey("u1"), UpdateExpression: aws.String("SET #m.#t.#e = :past"),
+		ExpressionAttributeNames:  map[string]string{"#m": "mfa", "#t": "totp", "#e": "pendingExpiresAt"},
+		ExpressionAttributeValues: map[string]types.AttributeValue{":past": numberValue(time.Now().Add(-time.Minute).Unix())},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Estado vigente que NO debe tocarse.
+	h.setNumber("u1", "lockedUntil", time.Now().Add(5*time.Minute).Unix())
+	h.setNumber("u1", "failedLogins", 2)
+	h.setNumber("u1", "failedLoginsAt", time.Now().Unix())
+
+	h.call(getMFAStatus, "u1", "", nil)
+	u := h.user("u1")
+	if !u.MFAEnabled() || len(u.MFA.RecoveryHashes) != recoveryCodeCount {
+		t.Fatal("la poda no debe tocar el factor activo ni sus códigos de recuperación")
+	}
+	if u.MFA.TOTP.PendingSecretEnc != "" || u.MFA.TOTP.PendingExpiresAt != 0 {
+		t.Fatal("el secreto pendiente vencido debía borrarse")
+	}
+	if u.LockedUntil == 0 || u.FailedLogins != 2 || u.FailedLoginsAt == 0 {
+		t.Fatalf("el bloqueo y los fallos vigentes deben conservarse: %+v", u)
+	}
+}
+
+func TestMFAIntegration_PruneDoesNotOverwriteAConcurrentChange(t *testing.T) {
+	h := newMFAHarness(t, "optional")
+	h.seedUser("u1", "op@example.com", "OPE")
+	oldLock := time.Now().Add(-time.Minute).Unix()
+	h.setNumber("u1", "lockedUntil", oldLock)
+	stale := h.user("u1")
+
+	// Entre la lectura y el borrado alguien bloquea la cuenta de nuevo.
+	newLock := time.Now().Add(10 * time.Minute).Unix()
+	h.setNumber("u1", "lockedUntil", newLock)
+
+	pruneStaleAuthState(h.ctx, h.app, stale, time.Now())
+	if got := h.user("u1").LockedUntil; got != newLock {
+		t.Fatalf("la poda borró un bloqueo nuevo: %d", got)
+	}
+}

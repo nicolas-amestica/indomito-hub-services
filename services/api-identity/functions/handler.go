@@ -158,6 +158,7 @@ func login(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) (eve
 	if get(ctx, a, "USER#"+alias.UserID, "IDENTITY", &u) != nil || !u.Active {
 		return fail(401, "INVALID_CREDENTIALS", "Usuario o clave incorrectos")
 	}
+	u = pruneStaleAuthState(ctx, a, u, time.Now())
 	if isLocked(u, time.Now()) {
 		return tooManyAttempts()
 	}
@@ -443,6 +444,7 @@ func saveUser(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) (
 	// La proyección es de lectura pública para IAM: nunca debe llevar factores ni bloqueos.
 	projection.MFA = nil
 	projection.FailedLogins = 0
+	projection.FailedLoginsAt = 0
 	projection.LockedUntil = 0
 	if e := put(ctx, a, projection); e != nil {
 		return fail(500, "INTERNAL_ERROR", "No fue posible guardar la proyección de usuario")

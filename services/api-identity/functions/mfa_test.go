@@ -182,3 +182,31 @@ func TestIsLocked(t *testing.T) {
 		t.Error("con bloqueo vigente debe estar bloqueada")
 	}
 }
+
+func TestFindStaleAuthState(t *testing.T) {
+	now := time.Now()
+	old := now.Add(-authFailureWindow - time.Minute).Unix()
+	fresh := now.Add(-time.Minute).Unix()
+	expiredPending := &domain.UserMFA{TOTP: &domain.TOTPFactor{PendingSecretEnc: "x", PendingExpiresAt: now.Add(-time.Minute).Unix()}}
+	livePending := &domain.UserMFA{TOTP: &domain.TOTPFactor{PendingSecretEnc: "x", PendingExpiresAt: now.Add(time.Minute).Unix()}}
+
+	cases := []struct {
+		name string
+		user domain.User
+		want staleAuthState
+	}{
+		{"cuenta limpia", domain.User{}, staleAuthState{}},
+		{"bloqueo vencido", domain.User{LockedUntil: now.Add(-time.Second).Unix()}, staleAuthState{lock: true}},
+		{"bloqueo vigente se conserva", domain.User{LockedUntil: now.Add(time.Minute).Unix()}, staleAuthState{}},
+		{"fallos fuera de ventana", domain.User{FailedLogins: 3, FailedLoginsAt: old}, staleAuthState{failures: true}},
+		{"fallos dentro de ventana se conservan", domain.User{FailedLogins: 3, FailedLoginsAt: fresh}, staleAuthState{}},
+		{"contador sin instante (estado previo)", domain.User{FailedLogins: 2}, staleAuthState{failures: true}},
+		{"secreto pendiente expirado", domain.User{MFA: expiredPending}, staleAuthState{pending: true}},
+		{"secreto pendiente vigente se conserva", domain.User{MFA: livePending}, staleAuthState{}},
+	}
+	for _, c := range cases {
+		if got := findStaleAuthState(c.user, now); got != c.want {
+			t.Errorf("%s: %+v, se esperaba %+v", c.name, got, c.want)
+		}
+	}
+}

@@ -20,8 +20,10 @@ type User struct {
 	// MFA contiene los factores adicionales de la cuenta. Nunca se serializa al cliente.
 	MFA *UserMFA `dynamodbav:"mfa,omitempty" json:"-"`
 	// FailedLogins y LockedUntil implementan el bloqueo temporal por intentos fallidos.
-	FailedLogins int   `dynamodbav:"failedLogins,omitempty" json:"-"`
-	LockedUntil  int64 `dynamodbav:"lockedUntil,omitempty" json:"-"`
+	// FailedLoginsAt es el instante del último fallo contado; los fallos fuera de la ventana se descartan.
+	FailedLogins   int   `dynamodbav:"failedLogins,omitempty" json:"-"`
+	FailedLoginsAt int64 `dynamodbav:"failedLoginsAt,omitempty" json:"-"`
+	LockedUntil    int64 `dynamodbav:"lockedUntil,omitempty" json:"-"`
 }
 
 // UserMFA agrupa los factores de autenticación adicionales de un usuario.

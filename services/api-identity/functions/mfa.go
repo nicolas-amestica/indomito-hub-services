@@ -81,6 +81,7 @@ func verifyMFA(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) 
 	if get(ctx, a, "USER#"+ch.UserID, "IDENTITY", &u) != nil || !u.Active {
 		return expired()
 	}
+	u = pruneStaleAuthState(ctx, a, u, time.Now())
 	if isLocked(u, time.Now()) {
 		return tooManyAttempts()
 	}
@@ -179,7 +180,7 @@ func authenticatedAccount(ctx context.Context, a *App, req events.APIGatewayV2HT
 	if get(ctx, a, "USER#"+userID, "IDENTITY", &u) != nil || !u.Active {
 		return domain.User{}, false
 	}
-	return u, true
+	return pruneStaleAuthState(ctx, a, u, time.Now()), true
 }
 
 // verifyAccountCode valida un código TOTP vigente de la cuenta y lo consume. Una falla cuenta para el bloqueo.
