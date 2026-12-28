@@ -48,6 +48,7 @@ Aplica este protocolo desde el inicio de toda tarea, aunque el prompt no lo menc
 ## Seguridad
 
 - Auth: JWT propio HMAC-SHA256, validado por el Lambda Authorizer del repo `authorizer` (stack `iam-auth-{stage}`) en el API Gateway compartido. Un solo punto de autorización: también valida las sesiones opacas de lectura temporal de Inbox; los microservicios consumen su contexto y no validan tokens de sesión por su cuenta
+- MFA opcional: TOTP y passkeys (WebAuthn) gestionados por `api-identity`; el authorizer solo valida el JWT final. Detalle en `docs/standards/architecture/auth-flow.md`
 - Azure EntraID: el codigo existe en el authorizer pero esta **deshabilitado** (`azureEnabled: false`). El proyecto no usa Azure como proveedor de identidad
 - Credenciales y secretos: únicamente AWS SSM Parameter Store tipo **SecureString**, nunca hardcodeados. AWS Secrets Manager está prohibido para evitar costos fijos o adicionales.
 - **Variables de entorno**: únicamente vía AWS SSM Parameter Store tipo **SecureString**. Prohibido usar variables de entorno planas (no encriptadas), archivos `.env` en producción u otro servicio distinto de SSM SecureString para este fin.
@@ -352,6 +353,8 @@ services/api-<nombre>/
 - Context first: `ctx context.Context` como primer argumento
 - Email vía SMTP desde Go con `github.com/wneessen/go-mail` (no usar SES). Exigir TLS 1.2 o superior, verificar certificados, usar contexto y timeout; credenciales en SSM SecureString. No agregar Node para enviar correos.
 - Reservar `api-` para servicios HTTP. Los procesadores por eventos o programación, como `payment-receipts` y `payment-monitoring`, no requieren ese prefijo y usan el mismo builder Go.
+
+- MFA en `services/api-identity`: TOTP cifrado con `/indomito/{stage}/auth/mfa-encryption-key` y passkeys con `go-webauthn` fijado en v0.18.0 (v0.18.1+ exige Go 1.26). `PASSKEY_RP_ID` es el dominio del frontend. Las pruebas de integración usan DynamoDB Local (`-tags e2e`).
 
 ## API Gateway compartido
 

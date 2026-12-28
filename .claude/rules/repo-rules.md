@@ -75,6 +75,8 @@ services/api-<nombre>/
 - Email vía SMTP desde Go con `github.com/wneessen/go-mail` (no usar SES). Exigir TLS 1.2 o superior, verificar certificados, usar contexto y timeout; credenciales en SSM SecureString. No agregar Node para enviar correos.
 - Reservar `api-` para servicios HTTP. Los procesadores por eventos o programación, como `payment-receipts` y `payment-monitoring`, no requieren ese prefijo y usan el mismo builder Go.
 
+- MFA en `services/api-identity`: TOTP cifrado con `/indomito/{stage}/auth/mfa-encryption-key` y passkeys con `go-webauthn` fijado en v0.18.0 (v0.18.1+ exige Go 1.26). `PASSKEY_RP_ID` es el dominio del frontend. Las pruebas de integración usan DynamoDB Local (`-tags e2e`).
+
 ## API Gateway compartido
 
 Los servicios **no crean su propio API Gateway**: registran sus rutas en el
