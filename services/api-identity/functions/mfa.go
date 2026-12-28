@@ -31,12 +31,20 @@ func invalidMFACode() (events.APIGatewayV2HTTPResponse, error) {
 // beginMFAStep decide qué sigue tras validar la clave de un usuario. Devuelve el cuerpo de respuesta
 // cuando falta un paso MFA, o nil cuando la cuenta puede abrir sesión de inmediato.
 func beginMFAStep(ctx context.Context, a *App, u domain.User) (map[string]any, error) {
-	if u.MFAEnabled() {
+	if u.HasSecondFactor() {
 		id, err := createChallenge(ctx, a, challengeKindVerify, u.ID, "")
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"step": "mfa", "challengeId": id}, nil
+		// methods le dice a la pantalla qué puede ofrecer; la validación real ocurre en verifyMFA.
+		methods := []string{}
+		if u.PasskeyCount > 0 {
+			methods = append(methods, "passkey")
+		}
+		if u.MFAEnabled() {
+			methods = append(methods, "totp")
+		}
+		return map[string]any{"step": "mfa", "challengeId": id, "methods": methods}, nil
 	}
 	if !a.mfaRequired() {
 		return nil, nil
@@ -63,12 +71,16 @@ func beginMFAStep(ctx context.Context, a *App, u domain.User) (map[string]any, e
 // verifyMFA completa el inicio de sesión con el código TOTP, un código de recuperación o la activación forzada.
 func verifyMFA(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) (events.APIGatewayV2HTTPResponse, error) {
 	var in struct {
-		ChallengeID  string `json:"challengeId"`
-		Code         string `json:"code"`
-		RecoveryCode string `json:"recoveryCode"`
+		ChallengeID  string          `json:"challengeId"`
+		Code         string          `json:"code"`
+		RecoveryCode string          `json:"recoveryCode"`
+		Passkey      json.RawMessage `json:"passkey"`
 	}
-	if json.Unmarshal([]byte(req.Body), &in) != nil || len(in.Code) > 16 || len(in.RecoveryCode) > 32 || (in.Code == "") == (in.RecoveryCode == "") {
+	if json.Unmarshal([]byte(req.Body), &in) != nil || len(in.Code) > 16 || len(in.RecoveryCode) > 32 || len(in.Passkey) > 16*1024 || credentialsProvided(in.Code, in.RecoveryCode, in.Passkey) != 1 {
 		return fail(400, "VALIDATION_ERROR", "Ingresa el código de verificación")
+	}
+	if string(in.Passkey) == "null" {
+		in.Passkey = nil
 	}
 	expired := func() (events.APIGatewayV2HTTPResponse, error) {
 		return fail(400, "CHALLENGE_INVALID", "La verificación expiró. Inicia sesión nuevamente")
@@ -89,14 +101,25 @@ func verifyMFA(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) 
 		deleteChallenge(ctx, a, in.ChallengeID)
 		return tooManyAttempts()
 	}
-	key, err := a.mfaKey(ctx)
-	if err != nil {
-		log.Printf("mfa event=key_unavailable userId=%s", u.ID)
-		return fail(500, "INTERNAL_ERROR", "No fue posible validar el código")
-	}
 	data := map[string]any{}
+	// La clave de cifrado MFA solo se lee cuando hace falta: una cuenta que usa únicamente llaves de acceso
+	// no depende de ella.
+	var key []byte
+	if len(in.Passkey) == 0 || ch.Kind == challengeKindSetup {
+		var keyErr error
+		if key, keyErr = a.mfaKey(ctx); keyErr != nil {
+			log.Printf("mfa event=key_unavailable userId=%s", u.ID)
+			return fail(500, "INTERNAL_ERROR", "No fue posible validar el código")
+		}
+	}
 	switch ch.Kind {
 	case challengeKindVerify:
+		if len(in.Passkey) > 0 {
+			if u.PasskeyCount == 0 || !verifyPasskeyAssertion(ctx, a, u, ch, in.Passkey) {
+				return mfaFailure(ctx, a, u.ID)
+			}
+			break
+		}
 		if !u.MFAEnabled() {
 			return expired()
 		}
@@ -118,7 +141,7 @@ func verifyMFA(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) 
 			}
 		}
 	case challengeKindSetup:
-		if in.RecoveryCode != "" || u.MFAEnabled() {
+		if in.RecoveryCode != "" || len(in.Passkey) > 0 || u.MFAEnabled() {
 			return expired()
 		}
 		secret, err := openSecret(key, ch.SecretEnc, setupAAD(u.ID))
@@ -152,6 +175,21 @@ func verifyMFA(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) 
 		session[k] = v
 	}
 	return response(200, session)
+}
+
+// credentialsProvided cuenta cuántos tipos de credencial llegaron; debe ser exactamente uno.
+func credentialsProvided(code, recoveryCode string, passkey json.RawMessage) int {
+	count := 0
+	if code != "" {
+		count++
+	}
+	if recoveryCode != "" {
+		count++
+	}
+	if len(passkey) > 0 && string(passkey) != "null" {
+		count++
+	}
+	return count
 }
 
 func mfaFailure(ctx context.Context, a *App, userID string) (events.APIGatewayV2HTTPResponse, error) {
@@ -408,9 +446,19 @@ func resetUserMFA(ctx context.Context, a *App, req events.APIGatewayV2HTTPReques
 	if get(ctx, a, "USER#"+targetID, "IDENTITY", &target) != nil {
 		return fail(404, "NOT_FOUND", "Usuario no encontrado")
 	}
-	if removeMFA(ctx, a, targetID) != nil {
+	if removeMFA(ctx, a, targetID) != nil || removeAllPasskeys(ctx, a, targetID) != nil {
 		return fail(500, "INTERNAL_ERROR", "No fue posible reiniciar la verificación")
 	}
 	log.Printf("mfa event=admin_reset actorId=%s targetId=%s", actor.ID, targetID)
 	return response(200, map[string]bool{"reset": true})
+}
+
+// securitySummary resume los segundos factores de la cuenta para que la app decida si sugerir configurarlos.
+type securitySummary struct {
+	TOTP     bool `json:"totp"`
+	Passkeys int  `json:"passkeys"`
+}
+
+func securityOf(u domain.User) securitySummary {
+	return securitySummary{TOTP: u.MFAEnabled(), Passkeys: u.PasskeyCount}
 }

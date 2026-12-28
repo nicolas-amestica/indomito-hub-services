@@ -6,6 +6,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/go-webauthn/webauthn/webauthn"
 	"ind-hub-api-gox-sls-pri-gh/bootstrap"
 	"ind-hub-api-gox-sls-pri-gh/libs/awsddb"
 	"os"
@@ -26,11 +27,18 @@ type App struct {
 	// MFAPolicy vale "required" u "optional". Cualquier otro valor se trata como "optional".
 	MFAPolicy string
 	// MFAIssuer es el nombre que la app autenticadora muestra junto a la cuenta.
-	MFAIssuer  string
-	keyCache   mfaKeyCache
-	secretOnce sync.Once
-	secret     string
-	secretErr  error
+	MFAIssuer string
+	// PasskeyRPID es el dominio al que quedan atadas las llaves de acceso (el host del sitio, sin esquema).
+	PasskeyRPID     string
+	PasskeyRPName   string
+	PasskeyOrigins  []string
+	webAuthnOnce    sync.Once
+	webAuthnClient  *webauthn.WebAuthn
+	webAuthnInitErr error
+	keyCache        mfaKeyCache
+	secretOnce      sync.Once
+	secret          string
+	secretErr       error
 }
 
 var once sync.Once
@@ -57,7 +65,7 @@ func GetApp(ctx context.Context) (*App, error) {
 		if issuer == "" {
 			issuer = "Indomito Hub"
 		}
-		instance = &App{DDB: awsddb.New(a), SSM: ssm.NewFromConfig(a), Table: table, SecretParam: param, ResetEmailParam: resetEmailParam, ProfilePhotos: s3.NewFromConfig(a), PhotosBucket: photosBucket, MFAKeyParam: os.Getenv("MFA_KEY_PARAM"), MFAPolicy: os.Getenv("MFA_POLICY"), MFAIssuer: issuer}
+		instance = &App{DDB: awsddb.New(a), SSM: ssm.NewFromConfig(a), Table: table, SecretParam: param, ResetEmailParam: resetEmailParam, ProfilePhotos: s3.NewFromConfig(a), PhotosBucket: photosBucket, MFAKeyParam: os.Getenv("MFA_KEY_PARAM"), MFAPolicy: os.Getenv("MFA_POLICY"), MFAIssuer: issuer, PasskeyRPID: strings.TrimSpace(os.Getenv("PASSKEY_RP_ID")), PasskeyRPName: strings.TrimSpace(os.Getenv("PASSKEY_RP_NAME")), PasskeyOrigins: splitList(os.Getenv("PASSKEY_ORIGINS"))}
 	})
 	return instance, appErr
 }
@@ -76,4 +84,14 @@ func (a *App) jwtSecret(ctx context.Context) (string, error) {
 		a.secret = *output.Parameter.Value
 	})
 	return a.secret, a.secretErr
+}
+
+func splitList(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
 }

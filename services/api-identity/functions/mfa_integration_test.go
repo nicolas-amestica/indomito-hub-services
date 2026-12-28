@@ -481,3 +481,16 @@ func TestMFAIntegration_PruneDoesNotOverwriteAConcurrentChange(t *testing.T) {
 		t.Fatalf("la poda borró un bloqueo nuevo: %d", got)
 	}
 }
+
+// rawUserProjection lee la proyección pública de un usuario (la que consume el listado de IAM).
+func (h *mfaHarness) rawUserProjection(t *testing.T, id string) map[string]types.AttributeValue {
+	t.Helper()
+	out, err := h.app.DDB.GetItem(h.ctx, &dynamodb.GetItemInput{
+		TableName: &h.app.Table, ConsistentRead: aws.Bool(true),
+		Key: map[string]types.AttributeValue{"pk": &types.AttributeValueMemberS{Value: "USERS"}, "sk": &types.AttributeValueMemberS{Value: "USER#" + id}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out.Item
+}

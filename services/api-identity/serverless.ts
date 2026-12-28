@@ -21,6 +21,9 @@ const MFA_KEY_PARAM = `/indomito/${STAGE}/auth/mfa-encryption-key`;
 // Pasar a "required" solo después de que los operadores tengan su TOTP activo y la clave MFA exista en SSM.
 const MFA_POLICY = "optional";
 const MFA_ISSUER = STAGE === "prd" ? "Indomito Hub" : `Indomito Hub (${STAGE})`;
+// Las llaves de acceso quedan atadas al dominio del sitio: cada ambiente tiene el suyo y una llave de dev no
+// sirve en producción. Debe coincidir exactamente con el host desde el que se abre la aplicación.
+const PASSKEY_HOST = STAGE === "prd" ? "nuevo.admin.girasindomito.cl" : `nuevo.admin.${STAGE}.girasindomito.cl`;
 const MFA_KEY_PARAM_ARN = {
   "Fn::Sub": `arn:\${AWS::Partition}:ssm:${REGION}:\${AWS::AccountId}:parameter${MFA_KEY_PARAM}`,
 };
@@ -58,6 +61,18 @@ const endpoints: GoHttpEndpoint[] = [
   { name: "fn-confirmar-mfa-cuenta-v1", method: "POST", path: "/auth/cuenta/mfa/confirmacion", timeout: 10, policies: accountMfaPolicies },
   { name: "fn-regenerar-codigos-mfa-v1", method: "POST", path: "/auth/cuenta/mfa/codigos-recuperacion", timeout: 10, policies: accountMfaPolicies },
   { name: "fn-desactivar-mfa-cuenta-v1", method: "POST", path: "/auth/cuenta/mfa/desactivacion", timeout: 10, policies: accountMfaPolicies },
+  {
+    name: "fn-opciones-passkey-login-v1",
+    method: "POST",
+    path: "/auth/mfa/passkey/opciones",
+    public: true,
+    timeout: 10,
+    policies: accountMfaPolicies,
+  },
+  { name: "fn-listar-passkeys-v1", method: "GET", path: "/auth/cuenta/passkeys", timeout: 10, policies: accountMfaPolicies },
+  { name: "fn-iniciar-registro-passkey-v1", method: "POST", path: "/auth/cuenta/passkeys/registro/inicio", timeout: 10, policies: accountMfaPolicies },
+  { name: "fn-confirmar-registro-passkey-v1", method: "POST", path: "/auth/cuenta/passkeys/registro/fin", timeout: 10, policies: accountMfaPolicies },
+  { name: "fn-eliminar-passkey-v1", method: "POST", path: "/auth/cuenta/passkeys/eliminacion", timeout: 10, policies: accountMfaPolicies },
   { name: "fn-reiniciar-mfa-usuario-v1", method: "POST", path: "/iam/usuarios/{id}/mfa/reinicio", timeout: 10, policies: rw },
   {
     name: "fn-solicitar-recuperacion-clave-v1",
@@ -150,5 +165,8 @@ module.exports = buildGoServiceServerless(ApiServices.Identity, endpoints, {
     MFA_KEY_PARAM,
     MFA_POLICY,
     MFA_ISSUER,
+    PASSKEY_RP_ID: PASSKEY_HOST,
+    PASSKEY_RP_NAME: "Indómito Hub",
+    PASSKEY_ORIGINS: `https://${PASSKEY_HOST}`,
   },
 });

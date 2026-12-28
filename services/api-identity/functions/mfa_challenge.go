@@ -20,7 +20,9 @@ const (
 	challengeMaxAttempts = 5
 	challengeKindVerify  = "verify"
 	challengeKindSetup   = "setup"
-	challengeIDLength    = 43
+	// challengeKindPasskeyRegister es el desafío de registro de una llave de acceso (con sesión iniciada).
+	challengeKindPasskeyRegister = "passkey-register"
+	challengeIDLength            = 43
 )
 
 // mfaChallenge es el estado entre la clave correcta y el código MFA. Solo se guarda el hash del
@@ -31,6 +33,8 @@ type mfaChallenge struct {
 	UserID    string `dynamodbav:"userId"`
 	Kind      string `dynamodbav:"kind"`
 	SecretEnc string `dynamodbav:"secretEnc,omitempty"`
+	// Session es el estado de la ceremonia WebAuthn en curso (JSON de webauthn.SessionData).
+	Session   string `dynamodbav:"session,omitempty"`
 	Attempts  int    `dynamodbav:"attempts"`
 	ExpiresAt int64  `dynamodbav:"expiresAt"`
 }
@@ -57,6 +61,29 @@ func createChallenge(ctx context.Context, a *App, kind, userID, secretEnc string
 	}
 	err = put(ctx, a, mfaChallenge{PK: challengePK(id), SK: "MFA", UserID: userID, Kind: kind, SecretEnc: secretEnc, ExpiresAt: time.Now().Add(challengeLifetime).Unix()})
 	return id, err
+}
+
+// createPasskeyRegisterChallenge guarda el estado de un registro de llave de acceso.
+func createPasskeyRegisterChallenge(ctx context.Context, a *App, userID, session string) (string, error) {
+	id, err := newChallengeID()
+	if err != nil {
+		return "", err
+	}
+	err = put(ctx, a, mfaChallenge{PK: challengePK(id), SK: "MFA", UserID: userID, Kind: challengeKindPasskeyRegister, Session: session, ExpiresAt: time.Now().Add(challengeLifetime).Unix()})
+	return id, err
+}
+
+// setChallengeSession guarda la sesión WebAuthn de un desafío de inicio de sesión ya existente.
+func setChallengeSession(ctx context.Context, a *App, id, session string) error {
+	_, err := a.DDB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:                 &a.Table,
+		Key:                       map[string]types.AttributeValue{"pk": &types.AttributeValueMemberS{Value: challengePK(id)}, "sk": &types.AttributeValueMemberS{Value: "MFA"}},
+		UpdateExpression:          aws.String("SET #s = :s"),
+		ConditionExpression:       aws.String("attribute_exists(pk) AND kind = :k"),
+		ExpressionAttributeNames:  map[string]string{"#s": "session"},
+		ExpressionAttributeValues: map[string]types.AttributeValue{":s": &types.AttributeValueMemberS{Value: session}, ":k": &types.AttributeValueMemberS{Value: challengeKindVerify}},
+	})
+	return err
 }
 
 func loadChallenge(ctx context.Context, a *App, id string) (mfaChallenge, error) {

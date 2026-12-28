@@ -2,7 +2,9 @@
 
 Servicio de identidad: login, sesión, IAM (usuarios, perfiles, módulos y permisos) y verificación en dos pasos (TOTP).
 
-## Verificación en dos pasos (TOTP)
+## Verificación en dos pasos (TOTP y llaves de acceso)
+
+Hay dos segundos factores, **ambos opcionales e independientes**: una cuenta puede tener uno, los dos o ninguno. Si tiene alguno, el login lo exige tras la clave. Ver más abajo la sección de llaves de acceso.
 
 Compatible con Google Authenticator, Authy, 1Password y cualquier app RFC 6238 (SHA-1, 6 dígitos, 30 s). No usa APIs de Google.
 
@@ -36,6 +38,28 @@ En `mfa-setup` activa el TOTP y agrega `recoveryCodes` a la respuesta. El desaf�
 - 5 fallas (clave o código) dentro de una ventana de 15 minutos bloquean la cuenta 10 minutos. Pasada la ventana el contador reinicia: fallos esporádicos de días distintos nunca se acumulan. Un administrador que edita al usuario en IAM también limpia el bloqueo.
 - Los logs registran el evento y el `userId`, nunca secretos ni códigos.
 
+### Llaves de acceso (passkeys / WebAuthn)
+
+Huella, rostro o PIN del teléfono o del computador, sin escribir códigos. Se usan **además de la clave**, como segundo factor.
+
+| Endpoint | Función |
+| --- | --- |
+| `POST /auth/mfa/passkey/opciones` | Público. `{ challengeId }` → opciones para que el navegador firme. No consume intentos |
+| `POST /auth/mfa/verificar` | Acepta además `{ challengeId, passkey }` con la aserción del navegador |
+| `GET /auth/cuenta/passkeys` | Lista las llaves de la cuenta |
+| `POST /auth/cuenta/passkeys/registro/inicio` | `{ password }`. Pide la clave actual y devuelve las opciones de registro |
+| `POST /auth/cuenta/passkeys/registro/fin` | `{ registrationId, name, credential }`. Guarda la llave |
+| `POST /auth/cuenta/passkeys/eliminacion` | `{ id, password }`. Elimina una llave |
+
+- `POST /auth/login` informa `methods: ["passkey", "totp"]` según lo que tenga la cuenta. La sesión y `/auth/permisos` incluyen `security: { totp, passkeys }`, que usa la app para mostrar el aviso cuando no hay ningún factor.
+- Las llaves se guardan como ítems `PASSKEYS#<userId>` / `CRED#<id>` con **solo la clave pública**: no hay secreto que proteger ni clave de cifrado asociada. El contador `passkeyCount` del usuario evita consultarlas en cada login.
+- Cada llave queda atada al dominio del sitio (`PASSKEY_RP_ID`): una llave de dev no sirve en producción. Una firma hecha para otro origen se rechaza. Si el contador de la llave retrocede (posible clon) se rechaza y se registra.
+- Exigen verificación de usuario (huella, rostro o PIN) y la clave actual al agregar o eliminar una llave.
+- Las llaves rechazadas cuentan para el bloqueo de la cuenta, igual que un código TOTP erróneo.
+- Una cuenta que usa solo llaves **no depende de la clave `mfa-encryption-key`** de SSM.
+- El reinicio administrativo (`/iam/usuarios/{id}/mfa/reinicio`) elimina también las llaves de la cuenta.
+- Una cuenta con solo llaves **no tiene códigos de recuperación** (se generan con el TOTP). Se recomienda registrar una segunda llave o activar también el TOTP.
+
 ### Limpieza de registros
 
 - Desafíos de inicio de sesión (`AUTH_CHALLENGE#`) y contadores por IP (`AUTH_RATE#`): llevan `expiresAt` y la tabla tiene TTL, así que DynamoDB los elimina solos. Los desafíos además se borran al usarse.
@@ -55,5 +79,7 @@ En `mfa-setup` activa el TOTP y agrega `recoveryCodes` a la respuesta. El desaf�
 cd services/api-identity && go test ./... -race
 # Flujos reales contra DynamoDB Local:
 docker run -d --rm -p 127.0.0.1:18000:8000 amazon/dynamodb-local -jar DynamoDBLocal.jar -inMemory
-MFA_DYNAMODB_LOCAL_ENDPOINT=http://127.0.0.1:18000 go test ./... -race -run MFAIntegration
+MFA_DYNAMODB_LOCAL_ENDPOINT=http://127.0.0.1:18000 go test ./... -race -run 'MFAIntegration|PasskeyIntegration'
+# Servidor HTTP real para pruebas de punta a punta con un navegador (autenticador virtual de Chrome):
+MFA_DYNAMODB_LOCAL_ENDPOINT=http://127.0.0.1:18000 E2E_ORIGIN=http://localhost:4397 go test -count=1 -tags e2e -run TestE2EServer ./functions
 ```

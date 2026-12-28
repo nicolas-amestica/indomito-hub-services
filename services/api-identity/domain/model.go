@@ -19,6 +19,9 @@ type User struct {
 	PasswordResetAttempts  int    `dynamodbav:"passwordResetAttempts,omitempty" json:"-"`
 	// MFA contiene los factores adicionales de la cuenta. Nunca se serializa al cliente.
 	MFA *UserMFA `dynamodbav:"mfa,omitempty" json:"-"`
+	// PasskeyCount es la cantidad de llaves de acceso registradas. Las llaves viven en ítems aparte
+	// (PASSKEYS#<id>); este contador evita consultarlas en cada inicio de sesión.
+	PasskeyCount int `dynamodbav:"passkeyCount,omitempty" json:"-"`
 	// FailedLogins y LockedUntil implementan el bloqueo temporal por intentos fallidos.
 	// FailedLoginsAt es el instante del último fallo contado; los fallos fuera de la ventana se descartan.
 	FailedLogins   int   `dynamodbav:"failedLogins,omitempty" json:"-"`
@@ -45,6 +48,9 @@ type TOTPFactor struct {
 	PendingSecretEnc string `dynamodbav:"pendingSecretEnc,omitempty"`
 	PendingExpiresAt int64  `dynamodbav:"pendingExpiresAt,omitempty"`
 }
+
+// HasSecondFactor indica si la cuenta tiene al menos un segundo factor: TOTP o alguna llave de acceso.
+func (u User) HasSecondFactor() bool { return u.MFAEnabled() || u.PasskeyCount > 0 }
 
 // MFAEnabled indica si el usuario tiene un TOTP confirmado y activo.
 func (u User) MFAEnabled() bool {

@@ -51,6 +51,16 @@ func Handle(ctx context.Context, req events.APIGatewayV2HTTPRequest) (events.API
 	switch {
 	case method == "POST" && path == "/auth/login":
 		return login(ctx, app, req)
+	case method == "POST" && path == "/auth/mfa/passkey/opciones":
+		return passkeyLoginOptions(ctx, app, req)
+	case method == "GET" && path == "/auth/cuenta/passkeys":
+		return listPasskeys(ctx, app, req)
+	case method == "POST" && path == "/auth/cuenta/passkeys/registro/inicio":
+		return startPasskeyRegistration(ctx, app, req)
+	case method == "POST" && path == "/auth/cuenta/passkeys/registro/fin":
+		return finishPasskeyRegistration(ctx, app, req)
+	case method == "POST" && path == "/auth/cuenta/passkeys/eliminacion":
+		return deletePasskey(ctx, app, req)
 	case method == "POST" && path == "/auth/mfa/verificar":
 		return verifyMFA(ctx, app, req)
 	case method == "GET" && path == "/auth/cuenta/mfa":
@@ -229,7 +239,7 @@ func sessionData(ctx context.Context, a *App, u domain.User) (map[string]any, er
 	u.ProfilePhoto, _ = loadProfilePhoto(ctx, a, u.ID)
 	effective := effectivePermissions(permissions.permissions)
 	token := signToken(u, effective, secret.value)
-	return map[string]any{"token": token, "expiresIn": 28800, "user": u, "permissions": effective}, nil
+	return map[string]any{"token": token, "expiresIn": 28800, "user": u, "permissions": effective, "security": securityOf(u)}, nil
 }
 func signToken(u domain.User, ps []permissionView, secret string) string {
 	now := time.Now().Unix()
@@ -355,7 +365,7 @@ func permissions(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest
 		return fail(500, "INTERNAL_ERROR", "No fue posible renovar la sesión")
 	}
 	u.ProfilePhoto, _ = loadProfilePhoto(ctx, a, u.ID)
-	return response(200, map[string]any{"token": signToken(u, effective, secret), "expiresIn": 28800, "user": u, "permissions": effective})
+	return response(200, map[string]any{"token": signToken(u, effective, secret), "expiresIn": 28800, "user": u, "permissions": effective, "security": securityOf(u)})
 }
 func listPartition(ctx context.Context, a *App, pk string, kind any) (events.APIGatewayV2HTTPResponse, error) {
 	items, e := query(ctx, a, pk)
@@ -416,7 +426,7 @@ func saveUser(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) (
 	if in.Active != nil {
 		active = *in.Active
 	}
-	u := domain.User{PK: "USER#" + in.ID, SK: "IDENTITY", MFA: existing.MFA, ID: in.ID, Name: strings.TrimSpace(in.Name), Email: strings.ToLower(strings.TrimSpace(in.Email)), RUT: strings.TrimSpace(in.RUT), PasswordHash: hash, ProfileCode: in.ProfileCode, Active: active, CreatedAt: time.Now().UTC().Format(time.RFC3339)}
+	u := domain.User{PK: "USER#" + in.ID, SK: "IDENTITY", MFA: existing.MFA, PasskeyCount: existing.PasskeyCount, ID: in.ID, Name: strings.TrimSpace(in.Name), Email: strings.ToLower(strings.TrimSpace(in.Email)), RUT: strings.TrimSpace(in.RUT), PasswordHash: hash, ProfileCode: in.ProfileCode, Active: active, CreatedAt: time.Now().UTC().Format(time.RFC3339)}
 	if existing.ID != "" {
 		if existing.Email != u.Email {
 			_ = deleteItem(ctx, a, "LOGIN#"+domain.NormalizeLogin(existing.Email), "IDENTITY")
@@ -443,6 +453,7 @@ func saveUser(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) (
 	projection.PasswordHash = ""
 	// La proyección es de lectura pública para IAM: nunca debe llevar factores ni bloqueos.
 	projection.MFA = nil
+	projection.PasskeyCount = 0
 	projection.FailedLogins = 0
 	projection.FailedLoginsAt = 0
 	projection.LockedUntil = 0

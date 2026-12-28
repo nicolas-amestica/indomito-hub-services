@@ -12,7 +12,9 @@
     "PASSWORD_RESET_EMAIL_PARAM",
     "PROFILE_PHOTOS_BUCKET_NAME",
     "MFA_KEY_PARAM",
-    "MFA_POLICY"
+    "MFA_POLICY",
+    "PASSKEY_RP_ID",
+    "PASSKEY_ORIGINS"
   ],
   "functions": [
     {
@@ -79,6 +81,11 @@
     { "name": "fn-confirmar-mfa-cuenta-v1", "entrypoint": "./cmd/fn-confirmar-mfa-cuenta-v1" },
     { "name": "fn-regenerar-codigos-mfa-v1", "entrypoint": "./cmd/fn-regenerar-codigos-mfa-v1" },
     { "name": "fn-desactivar-mfa-cuenta-v1", "entrypoint": "./cmd/fn-desactivar-mfa-cuenta-v1" },
-    { "name": "fn-reiniciar-mfa-usuario-v1", "entrypoint": "./cmd/fn-reiniciar-mfa-usuario-v1" }
+    { "name": "fn-reiniciar-mfa-usuario-v1", "entrypoint": "./cmd/fn-reiniciar-mfa-usuario-v1" },
+    { "name": "fn-opciones-passkey-login-v1", "entrypoint": "./cmd/fn-opciones-passkey-login-v1" },
+    { "name": "fn-listar-passkeys-v1", "entrypoint": "./cmd/fn-listar-passkeys-v1" },
+    { "name": "fn-iniciar-registro-passkey-v1", "entrypoint": "./cmd/fn-iniciar-registro-passkey-v1" },
+    { "name": "fn-confirmar-registro-passkey-v1", "entrypoint": "./cmd/fn-confirmar-registro-passkey-v1" },
+    { "name": "fn-eliminar-passkey-v1", "entrypoint": "./cmd/fn-eliminar-passkey-v1" }
   ]
 }
