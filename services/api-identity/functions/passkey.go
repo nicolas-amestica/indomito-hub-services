@@ -238,11 +238,11 @@ func startPasskeyRegistration(ctx context.Context, a *App, req events.APIGateway
 	}
 	creation, session, err := wa.BeginRegistration(user,
 		webauthn.WithExclusions(exclusions),
-		webauthn.WithResidentKeyRequirement(protocol.ResidentKeyRequirementRequired),
 		webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
-			ResidentKey:      protocol.ResidentKeyRequirementRequired,
 			UserVerification: protocol.VerificationRequired,
 		}),
+		// Aplicar al final para conservar residentKey y requireResidentKey.
+		webauthn.WithResidentKeyRequirement(protocol.ResidentKeyRequirementRequired),
 		webauthn.WithConveyancePreference(protocol.PreferNoAttestation),
 	)
 	if err != nil {
