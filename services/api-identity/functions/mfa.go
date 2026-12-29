@@ -89,6 +89,9 @@ func verifyMFA(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) 
 	if err != nil {
 		return expired()
 	}
+	if ch.Kind == passwordlessChallenge {
+		return finishPasswordless(ctx, a, in.ChallengeID, ch, in.Passkey)
+	}
 	var u domain.User
 	if get(ctx, a, "USER#"+ch.UserID, "IDENTITY", &u) != nil || !u.Active {
 		return expired()

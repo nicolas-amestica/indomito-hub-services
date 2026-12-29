@@ -238,9 +238,9 @@ func startPasskeyRegistration(ctx context.Context, a *App, req events.APIGateway
 	}
 	creation, session, err := wa.BeginRegistration(user,
 		webauthn.WithExclusions(exclusions),
-		webauthn.WithResidentKeyRequirement(protocol.ResidentKeyRequirementPreferred),
+		webauthn.WithResidentKeyRequirement(protocol.ResidentKeyRequirementRequired),
 		webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
-			ResidentKey:      protocol.ResidentKeyRequirementPreferred,
+			ResidentKey:      protocol.ResidentKeyRequirementRequired,
 			UserVerification: protocol.VerificationRequired,
 		}),
 		webauthn.WithConveyancePreference(protocol.PreferNoAttestation),
@@ -397,10 +397,14 @@ func removeAllPasskeys(ctx context.Context, a *App, userID string) error {
 // No consume intentos: el usuario puede cancelar el aviso del dispositivo y reintentar.
 func passkeyLoginOptions(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) (events.APIGatewayV2HTTPResponse, error) {
 	var in struct {
-		ChallengeID string `json:"challengeId"`
+		Passwordless bool   `json:"passwordless"`
+		ChallengeID  string `json:"challengeId"`
 	}
 	if json.Unmarshal([]byte(req.Body), &in) != nil {
 		return fail(400, "VALIDATION_ERROR", "Solicitud inválida")
+	}
+	if in.Passwordless && in.ChallengeID == "" {
+		return startPasswordless(ctx, a)
 	}
 	ch, err := loadChallenge(ctx, a, in.ChallengeID)
 	if err != nil || ch.Kind != challengeKindVerify {

@@ -394,3 +394,28 @@ func TestPasskeyHelpers(t *testing.T) {
 	}
 	_ = events.APIGatewayV2HTTPRequest{}
 }
+
+func TestPasswordlessLogin(t *testing.T) {
+	h := newPasskeyHarness(t)
+	h.seedUser("u1", "op@example.com", "OPE")
+	auth := newSoftAuthenticator(t)
+	status, _, code := h.registerPasskey(t, "u1", auth, "Teléfono")
+	wantStatus(t, "registro", status, 200, code)
+	status, options, code := h.call(passkeyLoginOptions, "", "", map[string]bool{"passwordless": true})
+	wantStatus(t, "inicio sin clave", status, 200, code)
+	id := options["challengeId"]
+	status, _, _ = h.call(verifyMFA, "", "", map[string]any{"challengeId": id, "code": "123456"})
+	if status == 200 {
+		t.Fatal("TOTP aceptado en desafío de llave")
+	}
+	body := map[string]any{"challengeId": id, "passkey": auth.assert(t, options["options"].(map[string]any), "u1")}
+	status, data, code := h.call(verifyMFA, "", "", body)
+	wantStatus(t, "llave sin clave", status, 200, code)
+	if data["token"] == nil {
+		t.Fatal("falta JWT")
+	}
+	status, _, _ = h.call(verifyMFA, "", "", body)
+	if status == 200 {
+		t.Fatal("desafío reutilizado")
+	}
+}
