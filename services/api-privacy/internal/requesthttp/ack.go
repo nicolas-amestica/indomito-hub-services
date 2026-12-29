@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/oklog/ulid/v2"
 	"ind-hub-api-gox-sls-pri-gh/libs/privacy"
@@ -46,6 +47,20 @@ func WithAckAttempt(ctx context.Context, attempt AckAttempt) context.Context {
 // NewAckPost sirve como adaptador interno. Devuelve nil al reservar POSTING y
 // deja intacto el writer. El bootstrap debe gestionar el resultado del adaptador.
 func NewAckPost(reserve func(context.Context, privacy.Ref, AckAttempt, string, AckCommand, privacy.Correlation) error) func(http.ResponseWriter, *http.Request) error {
+	return ackPostHandler(func(ctx context.Context) ackPostPreparation {
+		attempt, ok := ctx.Value(ackAttemptContextKey{}).(AckAttempt)
+		if !ok {
+			return nil
+		}
+		return func(request privacy.Ref, key string, cmd AckCommand, correlation privacy.Correlation) error {
+			return reserve(ctx, request, attempt, key, cmd, correlation)
+		}
+	})
+}
+
+type ackPostPreparation func(privacy.Ref, string, AckCommand, privacy.Correlation) error
+
+func ackPostHandler(resolve func(context.Context) ackPostPreparation) func(http.ResponseWriter, *http.Request) error {
 	return func(w http.ResponseWriter, r *http.Request) error {
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", http.MethodPost)
@@ -53,8 +68,8 @@ func NewAckPost(reserve func(context.Context, privacy.Ref, AckAttempt, string, A
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return nil
 		}
-		attempt, ok := r.Context().Value(ackAttemptContextKey{}).(AckAttempt)
-		if !ok {
+		prepare := resolve(r.Context())
+		if prepare == nil {
 			return privacy.Unauthorized
 		}
 		keys := r.Header.Values("Idempotency-Key")
@@ -73,7 +88,7 @@ func NewAckPost(reserve func(context.Context, privacy.Ref, AckAttempt, string, A
 		if err != nil {
 			return err
 		}
-		return reserve(r.Context(), request, attempt, keys[0], cmd, privacy.NewCorrelation())
+		return prepare(request, keys[0], cmd, privacy.NewCorrelation())
 	}
 }
 
@@ -122,4 +137,48 @@ func decodeAckCommand(body io.Reader) (AckCommand, error) {
 		cmd.Ordinals = append(cmd.Ordinals, *ordinal)
 	}
 	return cmd, nil
+}
+
+type ackIngressContextKey struct{}
+
+// AckIngress identifica una petición autenticada y autorizada por el ingreso privado.
+// La invocación proviene del runtime y la generación del vínculo resuelto por el servidor.
+type AckIngress struct {
+	Session, Actor, Channel, Invocation privacy.Ref
+	Generation                          uint64
+}
+
+// WithAckIngress acredita la autorización previa del flujo desde el ingreso privado.
+func WithAckIngress(ctx context.Context, ingress AckIngress) context.Context {
+	return context.WithValue(ctx, ackIngressContextKey{}, ingress)
+}
+
+// NewPreparedAckPost ejecuta la preparación interna sin escribir el sobre al cliente.
+func NewPreparedAckPost(prepare func(context.Context, privacy.Ref, AckIngress, string, AckCommand, privacy.Correlation) error) func(http.ResponseWriter, *http.Request) error {
+	return ackPostHandler(func(ctx context.Context) ackPostPreparation {
+		ingress, ok := ctx.Value(ackIngressContextKey{}).(AckIngress)
+		if !ok || !ValidAckRef(ingress.Session) || !ValidAckRef(ingress.Actor) || !ValidAckRef(ingress.Invocation) {
+			return nil
+		}
+		return func(request privacy.Ref, key string, cmd AckCommand, correlation privacy.Correlation) error {
+			return prepare(ctx, request, ingress, key, cmd, correlation)
+		}
+	})
+}
+
+// EncodeAckCreated serializa la representación exacta del 201 interno.
+func EncodeAckCreated(acknowledgedAt time.Time, correlation privacy.Correlation) ([]byte, error) {
+	body, err := json.Marshal(struct {
+		AcknowledgedAt time.Time `json:"acknowledgedAt"`
+	}{acknowledgedAt})
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(struct {
+		StatusCode int               `json:"statusCode"`
+		Headers    map[string]string `json:"headers"`
+		Body       string            `json:"body"`
+	}{http.StatusCreated, map[string]string{
+		"Cache-Control": "no-store", "Content-Type": "application/json", "X-Correlation-Id": string(correlation.ID()),
+	}, string(body)})
 }

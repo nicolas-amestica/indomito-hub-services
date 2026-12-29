@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"ind-hub-api-gox-sls-pri-gh/libs/privacy"
 )
@@ -73,5 +74,52 @@ func TestAckPostHTTP(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestAckPreparedHTTPContract(t *testing.T) {
+	request, delivery := privacy.NewCorrelation().ID(), privacy.NewCorrelation().ID()
+	ingress := AckIngress{
+		Session: privacy.NewCorrelation().ID(), Actor: privacy.NewCorrelation().ID(),
+		Channel: privacy.NewCorrelation().ID(), Invocation: privacy.NewCorrelation().ID(), Generation: 3,
+	}
+	body := `{"deliveryId":"` + string(delivery) + `","responseVersion":7,"ordinals":[]}`
+	calls := 0
+	handler := NewPreparedAckPost(func(_ context.Context, id privacy.Ref, in AckIngress, key string, cmd AckCommand, correlation privacy.Correlation) error {
+		calls++
+		if id != request || in != ingress || key != "opaque-ack-key-001" ||
+			cmd.DeliveryID != delivery || cmd.ResponseVersion != 7 || cmd.Ordinals == nil || !ValidAckRef(correlation.ID()) {
+			t.Fatal("la entrada privada o el comando no coincide")
+		}
+		at := time.Date(2026, 12, 29, 12, 30, 0, 123000000, time.UTC)
+		raw, err := EncodeAckCreated(at, correlation)
+		want := `{"statusCode":201,"headers":{"Cache-Control":"no-store","Content-Type":"application/json","X-Correlation-Id":"` +
+			string(correlation.ID()) + `"},"body":"{\"acknowledgedAt\":\"2026-12-29T12:30:00.123Z\"}"}`
+		if err != nil || string(raw) != want {
+			t.Fatalf("sobre 201 distinto del contrato: %s, %v", raw, err)
+		}
+		return nil
+	})
+	for _, authorized := range []bool{false, true} {
+		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		r.SetPathValue("id", string(request))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Idempotency-Key", "opaque-ack-key-001")
+		r.Header.Set("X-Invocation-Id", string(delivery))
+		if authorized {
+			r = r.WithContext(WithAckIngress(r.Context(), ingress))
+		}
+		w := httptest.NewRecorder()
+		w.Code = 0
+		err := handler(w, r)
+		if !authorized && !errors.Is(err, privacy.Unauthorized) || authorized && err != nil {
+			t.Fatalf("resultado de preparación inesperado: %v", err)
+		}
+		if w.Code != 0 || w.Body.Len() != 0 || len(w.Header()) != 0 {
+			t.Fatal("el adaptador expuso el sobre")
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("invocaciones inesperadas: %d", calls)
 	}
 }
