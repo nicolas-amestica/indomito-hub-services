@@ -1,0 +1,627 @@
+package persistence
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"ind-hub-api-gox-sls-pri-gh/libs/privacy"
+	"ind-hub-api-gox-sls-pri-gh/services/api-privacy/internal/requesthttp"
+)
+
+type ackPostFaultClient struct {
+	*dynamodb.Client
+	before     func()
+	after      func()
+	afterProof func()
+	loseReply  bool
+	commit     func(context.Context, *dynamodb.TransactWriteItemsInput, ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error)
+}
+
+func (c *ackPostFaultClient) TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, options ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	if c.commit != nil {
+		return c.commit(ctx, in, options...)
+	}
+	if c.before != nil {
+		c.before()
+	}
+	out, err := c.Client.TransactWriteItems(ctx, in, options...)
+	if err == nil && c.after != nil {
+		c.after()
+	}
+	if err == nil && c.loseReply {
+		return nil, errors.New("respuesta de DynamoDB perdida")
+	}
+	return out, err
+}
+
+func (c *ackPostFaultClient) TransactGetItems(ctx context.Context, in *dynamodb.TransactGetItemsInput, options ...func(*dynamodb.Options)) (*dynamodb.TransactGetItemsOutput, error) {
+	out, err := c.Client.TransactGetItems(ctx, in, options...)
+	if err == nil && c.afterProof != nil {
+		c.afterProof()
+	}
+	return out, err
+}
+
+func TestDynamoDBLocalAckPostHTTP(t *testing.T) {
+	for _, name := range []string{
+		"ordinary", "neutral",
+		"ordinary/first_commit_in_flight/session", "ordinary/first_commit_in_flight/authority",
+		"neutral/first_commit_in_flight/session", "neutral/first_commit_in_flight/authority",
+	} {
+		mode, scenario, lateFirst := strings.Cut(name, "/")
+		_, expirySource, _ := strings.Cut(scenario, "/")
+		t.Run(name, func(t *testing.T) {
+			ctx, client, table := localDynamoTable(t)
+			f := newDeliveryFixture(t, "NONE", mode == "neutral", 0)
+			fault := &ackPostFaultClient{Client: client}
+			now := f.now
+			var step time.Duration
+			var clockFailed bool
+			store, err := NewDynamoDBWithTransitionTime(fault, table, func(context.Context) (time.Time, time.Time, error) {
+				if clockFailed {
+					return time.Time{}, time.Time{}, errors.New("reloj sintético no disponible")
+				}
+				sample := now
+				if step != 0 {
+					now = now.Add(step)
+				}
+				return sample, sample, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			put := func(t *testing.T, row item) {
+				t.Helper()
+				if _, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: &table, Item: row}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for name, row := range f.rows {
+				if name != deliveryRowIndex(f.ack) && name != deliveryRowIndex(f.link) {
+					put(t, row)
+				}
+			}
+			current := f.current
+			caseRow := key(f.pk, "CASE")
+			maps.Copy(caseRow, f.caseBinding)
+			caseRow["state"], caseRow["version"] = stringValue(string(current.State)), number(current.Version)
+			caseRow["right"], caseRow["decision"] = stringValue(string(current.Right)), stringValue(string(current.Decision))
+			caseRow["updatedAt"] = timestamp(current.UpdatedAt)
+			caseRow["subject"], caseRow["trip"] = stringValue(string(current.Scope.Subject)), stringValue(string(current.Scope.Trip))
+			put(t, caseRow)
+			aggregate, initActions, err := store.newAckAggregateActions(current.ID, current.Version)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: initActions}); err != nil {
+				t.Fatal(err)
+			}
+			var auth deliveryAckAuthorization
+			if err := json.Unmarshal([]byte(text(f.ackAuth, "payload")), &auth); err != nil {
+				t.Fatal(err)
+			}
+			identity := auth.deliveryIdentity
+			control := ackPostControlKey(f.pk, identity)
+			ref := func() privacy.Ref { return privacy.NewCorrelation().ID() }
+			acquire := func(t *testing.T, invocation privacy.Ref) (requesthttp.AckAttempt, ackPostSession) {
+				t.Helper()
+				session := ackPostSession{
+					ID: ref(), Actor: identity.Recipient, Channel: auth.Channel, Version: 1,
+					Permission: "ACK_DELIVERY", ValidFrom: f.now.Add(-time.Hour), ExpiresAt: f.now.Add(time.Hour),
+				}
+				if mode == "neutral" {
+					session.Binding = identity
+				}
+				put(t, deliveryRow(t, key("DELIVERY_SESSION", string(session.ID)), session))
+				a := requesthttp.AckAttempt{Session: session.ID, Actor: session.Actor, Channel: session.Channel,
+					Fence: ref(), Invocation: invocation, Generation: identity.Generation}
+				put(t, deliveryRow(t, ackPostControlKey(f.pk, identity), ackPostOwner{identity, a.Session, a.Channel, a.Fence, a.Invocation, "ACK_DELIVERY", "ACQUIRED"}))
+				return a, session
+			}
+			executionCtx, cancel := context.WithTimeout(ctx, time.Minute)
+			defer cancel()
+			const budget = 400 * time.Millisecond
+			requestCtx := executionCtx
+			post := requesthttp.NewAckPost(store.ReserveAckPost)
+			invoke := func(t *testing.T, a requesthttp.AckAttempt, opaqueKey string, version uint64) error {
+				body := fmt.Sprintf(`{"deliveryId":%q,"responseVersion":%d,"ordinals":[]}`, identity.DeliveryID, version)
+				r := httptest.NewRequest("POST", "/", strings.NewReader(body))
+				r.SetPathValue("id", string(current.ID))
+				r.Header.Set("Content-Type", "application/json")
+				r.Header.Set("Idempotency-Key", opaqueKey)
+				w := httptest.NewRecorder()
+				w.Code = 0
+				err := post(w, r.WithContext(requesthttp.WithAckAttempt(requestCtx, a)))
+				if w.Code != 0 || w.Body.Len() != 0 {
+					t.Error("la reserva escribió una respuesta HTTP")
+				}
+				return err
+			}
+			const firstKey = "opaque-ack-key-001"
+			a, session := acquire(t, auth.InvocationID)
+			expect := func(t *testing.T, a requesthttp.AckAttempt, k string, v uint64, want error) {
+				t.Helper()
+				if err := invoke(t, a, k, v); !errors.Is(err, want) {
+					t.Fatalf("esperaba %v, obtuve %v", want, err)
+				}
+			}
+			resultKey := key(f.pk, "DELIVERY_ACK_RESULT#"+ackPostGeneration(identity))
+			firstIdempotencyKey := key(f.pk, "DELIVERY_ACK_KEY#"+ackPostGeneration(identity)+"#"+ackPostHash([]byte(firstKey)))
+			assertNoAck := func(t *testing.T, a requesthttp.AckAttempt) {
+				t.Helper()
+				for _, absent := range []item{
+					resultKey, firstIdempotencyKey,
+					key(f.pk, text(f.link, "SK")), key(f.pk, text(f.ack, "SK")),
+					key(f.pk, "DELIVERY_ACK_POST#"+string(a.Invocation)),
+				} {
+					if row, err := store.get(ctx, absent); err != nil || len(row) != 0 {
+						t.Fatalf("el rechazo dejó una escritura de acuse: %v", err)
+					}
+				}
+				binding, err := store.get(ctx, ackAggregateKey(f.pk, current.Version))
+				if err != nil || len(binding) == 0 || unsigned(binding, "sequence") != 0 {
+					t.Fatalf("el rechazo alteró la secuencia de auditoría: %v", err)
+				}
+				events, err := client.Query(ctx, &dynamodb.QueryInput{
+					TableName: &table, ConsistentRead: aws.Bool(true), KeyConditionExpression: aws.String("PK = :pk"),
+					ExpressionAttributeValues: item{":pk": stringValue(privacyOutboxPK)},
+				})
+				if err != nil || len(events.Items) != 0 {
+					t.Fatalf("el rechazo dejó eventos en el outbox: %v", err)
+				}
+			}
+			expect(t, a, firstKey, current.Version, privacy.Unavailable)
+			assertNoAck(t, a)
+			requestCtx = WithAckPostExecution(executionCtx, budget)
+			marginSession := session
+			marginSession.ExpiresAt = now.Add(budget / 2)
+			put(t, deliveryRow(t, key("DELIVERY_SESSION", string(session.ID)), marginSession))
+			expect(t, a, firstKey, current.Version, privacy.Conflict)
+			assertNoAck(t, a)
+			put(t, deliveryRow(t, key("DELIVERY_SESSION", string(session.ID)), session))
+			expect(t, a, firstKey, current.Version-1, privacy.Conflict)
+			now = session.ExpiresAt
+			expect(t, a, firstKey, current.Version, privacy.TokenExpired)
+			now = f.now
+			noPermission := session
+			noPermission.Permission = "READ_DELIVERY"
+			put(t, deliveryRow(t, key("DELIVERY_SESSION", string(session.ID)), noPermission))
+			expect(t, a, firstKey, current.Version, privacy.Forbidden)
+			put(t, deliveryRow(t, key("DELIVERY_SESSION", string(session.ID)), session))
+			// Conserva el orden canónico al introducir la revocación en el fixture.
+			revokedAuthority := maps.Clone(f.authority)
+			payload := text(f.authority, "payload")
+			if !strings.Contains(payload, `"Revoked":false`) {
+				t.Fatal("falta el campo de revocación en el fixture")
+			}
+			revokedAuthority["payload"] = stringValue(strings.Replace(payload, `"Revoked":false`, `"Revoked":true`, 1))
+			put(t, revokedAuthority)
+			expect(t, a, firstKey, current.Version, privacy.NotFound)
+			put(t, f.authority)
+			var receipt deliveryServiceReceipt
+			if err := json.Unmarshal([]byte(text(f.receipt, "payload")), &receipt); err != nil {
+				t.Fatal(err)
+			}
+			receipt.Status = "POSTING"
+			put(t, deliveryRow(t, f.receipt, receipt))
+			expect(t, a, firstKey, current.Version, privacy.Conflict)
+			put(t, f.receipt)
+
+			foreign := session
+			foreign.ID, foreign.Actor = ref(), ref()
+			put(t, deliveryRow(t, key("DELIVERY_SESSION", string(foreign.ID)), foreign))
+			foreignAttempt := a
+			foreignAttempt.Session, foreignAttempt.Actor = foreign.ID, foreign.Actor
+			expect(t, foreignAttempt, firstKey, current.Version, privacy.NotFound)
+
+			// Cada revocación ocurre después de las lecturas y antes del CAS.
+			revoked := session
+			revoked.Revoked = true
+			sessionKey := key("DELIVERY_SESSION", string(session.ID))
+			const revocationBudget = 4 * time.Second
+			for _, race := range []struct {
+				name string
+				rows []item
+				want privacy.Code
+			}{
+				{"session", []item{deliveryRow(t, sessionKey, revoked), revokedAuthority}, privacy.Unauthorized},
+				{"permission", []item{deliveryRow(t, sessionKey, noPermission), revokedAuthority}, privacy.Forbidden},
+				{"authority", []item{revokedAuthority}, privacy.NotFound},
+			} {
+				t.Run("concurrent_"+race.name, func(t *testing.T) {
+					requestCtx = WithAckPostExecution(executionCtx, revocationBudget)
+					t.Cleanup(func() {
+						requestCtx = WithAckPostExecution(executionCtx, budget)
+						fault.before = nil
+						put(t, deliveryRow(t, sessionKey, session))
+						put(t, f.authority)
+					})
+					writes := 0
+					fault.before = func() {
+						writes++
+						for _, row := range race.rows {
+							put(t, row)
+						}
+					}
+					expect(t, a, firstKey, current.Version, race.want)
+					if writes != 1 {
+						t.Fatalf("el rechazo debe resolverse sin repetir el CAS: %d", writes)
+					}
+					assertNoAck(t, a)
+				})
+			}
+
+			// La autoridad vence entre la preparación del sobre y el envío del CAS.
+			shortAuthority := maps.Clone(f.authority)
+			originalExpiry := f.now.Add(time.Hour).Format(time.RFC3339Nano)
+			if !strings.Contains(payload, originalExpiry) {
+				t.Fatal("falta el vencimiento de autoridad en el fixture")
+			}
+			shortAuthority["payload"] = stringValue(strings.Replace(payload, originalExpiry,
+				f.now.Add(2500*time.Millisecond).Format(time.RFC3339Nano), 1))
+			put(t, shortAuthority)
+			step = time.Second
+			fault.before = func() { t.Fatal("se intentó escribir después de expirar la autoridad") }
+			expect(t, a, firstKey, current.Version, privacy.NotFound)
+			fault.before = nil
+			assertNoAck(t, a)
+			step, now = 0, f.now
+			put(t, f.authority)
+
+			shortSession := session
+			shortSession.ExpiresAt = now.Add(1500 * time.Millisecond)
+			put(t, deliveryRow(t, key("DELIVERY_SESSION", string(session.ID)), shortSession))
+			step = time.Second
+			expect(t, a, firstKey, current.Version, privacy.TokenExpired)
+			// La tercera muestra permite preparar el 201. La cuarta precede el envío.
+			now = f.now
+			shortSession.ExpiresAt = now.Add(2500 * time.Millisecond)
+			put(t, deliveryRow(t, key("DELIVERY_SESSION", string(session.ID)), shortSession))
+			fault.before = func() { t.Fatal("se intentó escribir después de expirar la sesión") }
+			expect(t, a, firstKey, current.Version, privacy.TokenExpired)
+			fault.before = nil
+			assertNoAck(t, a)
+			step = 0
+			put(t, deliveryRow(t, key("DELIVERY_SESSION", string(session.ID)), session))
+			step = time.Second
+			expectedCommit := now.Add(2 * step)
+			if lateFirst {
+				expiry := now.Add(10 * time.Second)
+				want := privacy.TokenExpired
+				if expirySource == "session" {
+					shortSession.ExpiresAt = expiry
+					put(t, deliveryRow(t, sessionKey, shortSession))
+				} else {
+					shortAuthority["payload"] = stringValue(strings.Replace(payload, originalExpiry, expiry.Format(time.RFC3339Nano), 1))
+					put(t, shortAuthority)
+					want = privacy.NotFound
+				}
+
+				var flushCommit func() error
+				fault.commit = func(local context.Context, in *dynamodb.TransactWriteItemsInput, options ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+					if flushCommit != nil {
+						t.Fatal("se intentó enviar otro CAS con el primer acuse pendiente")
+					}
+					// Retiene el envío recibido antes de llamar a DynamoDB. El
+					// contexto de la tabla permite ejecutarlo tras vencer el local.
+					flushCommit = func() error {
+						_, err := client.TransactWriteItems(ctx, in, options...)
+						return err
+					}
+					<-local.Done()
+					if !errors.Is(local.Err(), context.DeadlineExceeded) {
+						t.Fatalf("el CAS local debe vencer por plazo: %v", local.Err())
+					}
+					now, step = expiry, 0
+					return nil, local.Err()
+				}
+				expect(t, a, firstKey, current.Version, want)
+				if flushCommit == nil {
+					t.Fatal("el primer CAS no llegó a la barrera")
+				}
+				assertNoAck(t, a)
+				pending, err := store.get(ctx, control)
+				var owner ackPostOwner
+				if err != nil || !decodeDeliveryPayload(text(pending, "payload"), maxDeliveryPayload, &owner) ||
+					owner.State != "ACQUIRED" || owner.Fence != a.Fence || owner.Invocation != a.Invocation {
+					t.Fatalf("el envío pendiente alteró el control adquirido: %v", err)
+				}
+				evidenceRows, err := client.Query(ctx, &dynamodb.QueryInput{
+					TableName: &table, ConsistentRead: aws.Bool(true),
+					KeyConditionExpression:    aws.String("PK = :pk AND begins_with(SK, :prefix)"),
+					ExpressionAttributeValues: item{":pk": stringValue(f.pk), ":prefix": stringValue("DELIVERY_ACK#")},
+				})
+				if err != nil || len(evidenceRows.Items) != 0 {
+					t.Fatalf("el envío pendiente dejó evidencia: %v", err)
+				}
+				if err := flushCommit(); err != nil {
+					t.Fatalf("la transacción despachada no se confirmó tarde: %v", err)
+				}
+				fault.commit = nil
+				// Restablece la vigencia del fixture para probar el 409 por
+				// ocupación con guardas válidas y el reloj aún adelantado.
+				put(t, deliveryRow(t, sessionKey, session))
+				put(t, f.authority)
+			} else {
+				fault.loseReply = true
+				expect(t, a, firstKey, current.Version, nil)
+				fault.loseReply = false
+			}
+			step = 0
+			first, err := store.get(ctx, resultKey)
+			if err != nil || len(first) == 0 {
+				t.Fatalf("resultado faltante: %v", err)
+			}
+			var result ackPostResult
+			if err := json.Unmarshal([]byte(text(first, "payload")), &result); err != nil {
+				t.Fatal(err)
+			}
+			evidenceRow, err := store.get(ctx, key(f.pk, "DELIVERY_ACK#"+string(result.Evidence)))
+			var evidence deliveryAcknowledgement
+			if err != nil || !decodeDeliveryPayload(text(evidenceRow, "payload"), maxDeliveryPayload, &evidence) ||
+				result.Status != http.StatusCreated || !result.AcknowledgedAt.Equal(expectedCommit) ||
+				!evidence.AcknowledgedAt.Equal(expectedCommit) {
+				t.Fatalf("resultado y evidencia deben usar la fecha del commit: %v", err)
+			}
+			controlRow, err := store.get(ctx, control)
+			var posting ackPosting
+			if err != nil || !decodeDeliveryPayload(text(controlRow, "payload"), maxDeliveryPayload, &posting) {
+				t.Fatalf("reserva POSTING inválida: %v", err)
+			}
+			receiptRow, err := store.get(ctx, key(f.pk, "DELIVERY_ACK_POST#"+string(a.Invocation)))
+			envelope := fmt.Sprintf(`{"statusCode":201,"headers":{"Cache-Control":"no-store","Content-Type":"application/json","X-Correlation-Id":%q},"body":%q}`,
+				posting.Correlation, fmt.Sprintf(`{"acknowledgedAt":%q}`, expectedCommit.Format(time.RFC3339Nano)))
+			if err != nil || posting.State != "POSTING" || posting.Fence != a.Fence || posting.Invocation != a.Invocation ||
+				posting.ResponseHash != ackPostHash([]byte(envelope)) || text(receiptRow, "payload") != text(controlRow, "payload") {
+				t.Fatalf("la reserva no acredita el sobre 201 exacto: %v", err)
+			}
+			outbox, err := store.get(ctx, key(privacyOutboxPK, string(result.Event)))
+			event, ok := decodeAuditEnvelope([]byte(text(outbox, "event")))
+			if err != nil || !ok || event.Aggregate != aggregate || event.Version != 1 ||
+				!event.OccurredAt.Equal(result.AcknowledgedAt) || (event.Actor == a.Actor) != (mode == "ordinary") {
+				t.Fatalf("evento inválido: %v", err)
+			}
+			expect(t, a, firstKey, current.Version, privacy.Conflict)
+			if lateFirst {
+				other := a
+				other.Fence, other.Invocation = ref(), ref()
+				expect(t, other, "opaque-ack-key-002", current.Version, privacy.Conflict)
+				for _, unchanged := range []struct {
+					key, before item
+				}{
+					{control, controlRow}, {resultKey, first},
+					{key(f.pk, "DELIVERY_ACK#"+string(result.Evidence)), evidenceRow},
+					{key(f.pk, "DELIVERY_ACK_POST#"+string(other.Invocation)), nil},
+				} {
+					row, err := store.get(ctx, unchanged.key)
+					if err != nil || text(row, "payload") != text(unchanged.before, "payload") ||
+						(unchanged.before == nil && len(row) != 0) {
+						t.Fatalf("el reintento alteró la reserva o la evidencia: %v", err)
+					}
+				}
+				link, err := store.get(ctx, key(f.pk, text(f.link, "SK")))
+				var binding deliveryAcknowledgementLink
+				if err != nil || !decodeDeliveryPayload(text(link, "payload"), maxDeliveryPayload, &binding) ||
+					binding.deliveryIdentity != identity || binding.EvidenceID != result.Evidence {
+					t.Fatalf("el vínculo del primer acuse debe conservar la evidencia exacta: %v", err)
+				}
+				sequence, err := store.get(ctx, ackAggregateKey(f.pk, current.Version))
+				if err != nil || unsigned(sequence, "sequence") != 1 {
+					t.Fatalf("el reintento duplicó el crédito de auditoría: %v", err)
+				}
+				events, err := client.Query(ctx, &dynamodb.QueryInput{
+					TableName: &table, ConsistentRead: aws.Bool(true), KeyConditionExpression: aws.String("PK = :pk"),
+					ExpressionAttributeValues: item{":pk": stringValue(privacyOutboxPK)},
+				})
+				if err != nil || len(events.Items) != 1 {
+					t.Fatalf("el reintento duplicó el evento del primer acuse: %v", err)
+				}
+				return
+			}
+
+			now = now.Add(time.Minute)
+			activeKey := key(f.pk, "DELIVERY_ACTIVE")
+			previous := activeDelivery{deliveryIdentity: identity, Status: "USABLE"}
+			replacement := previous
+			replacement.Generation++
+			replaced, _ := acquire(t, ref())
+			fault.before = func() {
+				put(t, deliveryRow(t, activeKey, replacement))
+			}
+			denial := privacy.NotFound
+			if mode == "neutral" {
+				denial = privacy.Unauthorized
+			}
+			expect(t, replaced, firstKey, current.Version, denial)
+			fault.before = nil
+			for _, absent := range []item{
+				key(f.pk, "DELIVERY_ACK_POST#"+string(replaced.Invocation)),
+				key(f.pk, "DELIVERY_ACK_RESULT#"+ackPostGeneration(replacement.deliveryIdentity)),
+			} {
+				if row, err := store.get(ctx, absent); err != nil || len(row) != 0 {
+					t.Fatalf("la sustitución dejó una reserva o resultado: %v", err)
+				}
+			}
+			put(t, f.active)
+			replay, _ := acquire(t, ref())
+			stale := replay
+			stale.Fence = a.Fence
+			expect(t, stale, firstKey, current.Version, privacy.Conflict)
+			results := make(chan error, 2)
+			for _, k := range []string{firstKey, "opaque-ack-key-002"} {
+				go func() { results <- invoke(t, replay, k, current.Version) }()
+			}
+			successes := 0
+			for range 2 {
+				if err := <-results; err == nil {
+					successes++
+				} else if !errors.Is(err, privacy.Conflict) {
+					t.Errorf("resultado concurrente: %v", err)
+				}
+			}
+			if successes != 1 {
+				t.Fatalf("reservas concurrentes confirmadas: %d", successes)
+			}
+			replay, _ = acquire(t, ref())
+			fault.loseReply = true
+			expect(t, replay, "opaque-ack-key-003", current.Version, nil)
+			fault.loseReply = false
+			after, err := store.get(ctx, resultKey)
+			if err != nil || text(after, "payload") != text(first, "payload") {
+				t.Fatalf("el replay cambió el resultado: %v", err)
+			}
+			binding, err := store.get(ctx, ackAggregateKey(f.pk, current.Version))
+			if err != nil || unsigned(binding, "sequence") != 1 {
+				t.Fatalf("el replay emitió auditoría adicional: %v", err)
+			}
+
+			for _, late := range []struct {
+				name                          string
+				delay                         time.Duration
+				lost, unreliable, duringProof bool
+				want                          privacy.Code
+			}{
+				{"session", 3 * time.Second, false, false, false, privacy.TokenExpired},
+				{"authority", 4 * time.Second, true, false, false, privacy.NotFound},
+				{"proof_after_expiry", 4 * time.Second, true, false, true, privacy.NotFound},
+				{"clock", 0, false, true, false, privacy.Unavailable},
+			} {
+				t.Run(late.name, func(t *testing.T) {
+					now = f.now.Add(time.Minute)
+					reserved, activeSession := acquire(t, ref())
+					if late.name == "session" {
+						activeSession.ExpiresAt = now.Add(2 * time.Second)
+						put(t, deliveryRow(t, key("DELIVERY_SESSION", string(activeSession.ID)), activeSession))
+					}
+					if late.want == privacy.NotFound {
+						row := maps.Clone(f.authority)
+						row["payload"] = stringValue(strings.Replace(payload, originalExpiry,
+							now.Add(3*time.Second).Format(time.RFC3339Nano), 1))
+						put(t, row)
+					}
+					fault.loseReply = late.lost
+					delayConfirmation := func() {
+						now = now.Add(late.delay)
+						clockFailed = late.unreliable
+					}
+					if late.duringProof {
+						fault.afterProof = delayConfirmation
+					} else {
+						fault.after = delayConfirmation
+					}
+					if err := invoke(t, reserved, firstKey, current.Version); !errors.Is(err, late.want) {
+						t.Fatalf("esperaba %v, obtuve %v", late.want, err)
+					}
+					fault.after, fault.afterProof, fault.loseReply, clockFailed = nil, nil, false, false
+					now = f.now.Add(time.Minute)
+					put(t, f.authority)
+					owner, err := store.get(ctx, control)
+					receipt, proofErr := store.get(ctx, key(f.pk, "DELIVERY_ACK_POST#"+string(reserved.Invocation)))
+					var pending ackPosting
+					if err != nil || proofErr != nil || !decodeDeliveryPayload(text(owner, "payload"), maxDeliveryPayload, &pending) ||
+						pending.State != "POSTING" || pending.Invocation != reserved.Invocation ||
+						text(receipt, "payload") != text(owner, "payload") {
+						t.Fatal("la confirmación tardía debe conservar la ocupación exacta")
+					}
+					if err := invoke(t, reserved, firstKey, current.Version); !errors.Is(err, privacy.Conflict) {
+						t.Fatalf("el reintento adoptó el POSTING incierto: %v", err)
+					}
+				})
+			}
+
+			// La activación conserva la versión de respuesta y crea un vínculo y un GET propios.
+			identity = replacement.deliveryIdentity
+			identity.DeliveryID = ref()
+			if mode == "neutral" {
+				identity.Recipient = ref()
+			}
+			readPayload := func(row item, target any) {
+				t.Helper()
+				if err := json.Unmarshal([]byte(text(row, "payload")), target); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var delivery privateDelivery
+			readPayload(f.delivery, &delivery)
+			delivery.DeliveryID, delivery.Generation, delivery.Recipient = identity.DeliveryID, identity.Generation, identity.Recipient
+			put(t, deliveryRow(t, key(f.pk, "DELIVERY#"+string(identity.DeliveryID)), delivery))
+			put(t, deliveryRow(t, key(f.pk, "DELIVERY_RESPONSE"), delivery.deliveryResponse))
+			if mode == "neutral" {
+				var authority neutralDeliveryAuthority
+				readPayload(f.authority, &authority)
+				authority.deliveryIdentity = identity
+				put(t, deliveryRow(t, key(f.pk, "NEUTRAL_AUTHORITY#"+string(identity.DeliveryID)), authority))
+				var decision privateDeliveryDecision
+				readPayload(f.decisionRow, &decision)
+				decision.Recipient = identity.Recipient
+				put(t, deliveryRow(t, deliveryDecisionKey(f.pk), decision))
+				caseRow["decisionDeliveryRecipient"] = stringValue(string(identity.Recipient))
+				put(t, caseRow)
+			}
+			put(t, deliveryRow(t, activeKey, activeDelivery{identity, "USABLE"}))
+			readPayload(f.receipt, &receipt)
+			receipt.deliveryIdentity, receipt.ReceiptID, receipt.ConfirmedAt = identity, ref(), now
+			put(t, deliveryRow(t, key(f.pk, "DELIVERY_SERVICE#"+string(identity.DeliveryID)+"#0"), receipt))
+			now = now.Add(time.Second)
+			auth.deliveryIdentity, auth.InvocationID, auth.EvidenceID = identity, ref(), ref()
+			auth.AuthenticatedActor, auth.AuthenticatedAt = identity.Recipient, now
+			put(t, deliveryRow(t, key(f.pk, "DELIVERY_ACK_AUTH#"+string(auth.InvocationID)), auth))
+			next, _ := acquire(t, auth.InvocationID)
+			expect(t, next, firstKey, current.Version, nil)
+
+			nextResultKey := key(f.pk, "DELIVERY_ACK_RESULT#"+ackPostGeneration(identity))
+			nextRow, err := store.get(ctx, nextResultKey)
+			var nextResult ackPostResult
+			if err != nil || !decodeDeliveryPayload(text(nextRow, "payload"), maxDeliveryPayload, &nextResult) ||
+				nextResult.deliveryIdentity != identity || nextResult.Evidence != auth.EvidenceID ||
+				nextResult.Status != http.StatusCreated || !nextResult.AcknowledgedAt.Equal(now) ||
+				!nextResult.AcknowledgedAt.After(result.AcknowledgedAt) || nextResult.Event == result.Event {
+				t.Fatalf("resultado de la generación nueva inválido: %v", err)
+			}
+			nextEvidenceRow, err := store.get(ctx, key(f.pk, "DELIVERY_ACK#"+string(nextResult.Evidence)))
+			var nextEvidence deliveryAcknowledgement
+			if err != nil || !decodeDeliveryPayload(text(nextEvidenceRow, "payload"), maxDeliveryPayload, &nextEvidence) ||
+				!nextEvidence.same(delivery) || nextEvidence.AuthenticatedActor != identity.Recipient ||
+				nextEvidence.EvidenceID != nextResult.Evidence || !nextEvidence.AcknowledgedAt.Equal(now) ||
+				len(nextEvidence.ServiceReceipts) != 1 || nextEvidence.ServiceReceipts[0] != receipt.ReceiptID {
+				t.Fatalf("evidencia de la generación nueva inválida: %v", err)
+			}
+			nextControl, err := store.get(ctx, ackPostControlKey(f.pk, identity))
+			var nextPosting ackPosting
+			if err != nil || !decodeDeliveryPayload(text(nextControl, "payload"), maxDeliveryPayload, &nextPosting) ||
+				nextPosting.State != "POSTING" || nextPosting.deliveryIdentity != identity ||
+				nextPosting.Fence != next.Fence || nextPosting.Invocation != next.Invocation ||
+				nextPosting.Session != next.Session || nextPosting.KeyHash != posting.KeyHash {
+				t.Fatalf("reserva de la generación nueva inválida: %v", err)
+			}
+			nextOutbox, err := store.get(ctx, key(privacyOutboxPK, string(nextResult.Event)))
+			nextEvent, ok := decodeAuditEnvelope([]byte(text(nextOutbox, "event")))
+			if err != nil || !ok || nextEvent.Aggregate != aggregate || nextEvent.Version != 2 ||
+				!nextEvent.OccurredAt.Equal(now) || (nextEvent.Actor == next.Actor) != (mode == "ordinary") {
+				t.Fatalf("evento de la generación nueva inválido: %v", err)
+			}
+			for _, historical := range []item{first, evidenceRow, outbox} {
+				row, err := store.get(ctx, key(text(historical, "PK"), text(historical, "SK")))
+				if err != nil || len(row) == 0 || text(row, "payload") != text(historical, "payload") ||
+					text(row, "event") != text(historical, "event") {
+					t.Fatalf("cambió el historial de la generación anterior: %v", err)
+				}
+			}
+			binding, err = store.get(ctx, ackAggregateKey(f.pk, current.Version))
+			if err != nil || unsigned(binding, "sequence") != 2 {
+				t.Fatalf("la generación nueva no añadió exactamente un evento: %v", err)
+			}
+
+		})
+	}
+}
