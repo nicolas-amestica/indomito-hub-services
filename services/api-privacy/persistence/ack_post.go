@@ -33,6 +33,7 @@ type ackPostOwner struct {
 	deliveryIdentity
 	Session, Channel, Fence, Invocation privacy.Ref
 	Operation, State                    string
+	ControlNumber                       uint64 `json:",omitempty"`
 }
 
 type ackPosting struct {
@@ -76,17 +77,17 @@ func ackPostControlKey(pk string, identity deliveryIdentity) item {
 // adquirido. El ingreso privado provee la sesión resuelta y el fence. Para el
 // primer acuse también debe existir la atestación privada de esa invocación.
 func (d *DynamoDB) ReserveAckPost(ctx context.Context, request privacy.Ref, attempt requesthttp.AckAttempt, opaqueKey string, cmd requesthttp.AckCommand, correlation privacy.Correlation) error {
-	err := d.reserveAckPost(ctx, request, attempt, opaqueKey, cmd, correlation, false)
+	err := d.reserveAckPost(ctx, request, attempt, opaqueKey, cmd, correlation, false, nil)
 	if errors.Is(err, errAckPostCondition) {
 		// El CAS rechazado no escribió. Releer con consistencia fuerte y
 		// aplicar la precedencia de las guardas sin volver a reservar.
-		return d.reserveAckPost(ctx, request, attempt, opaqueKey, cmd, correlation, true)
+		return d.reserveAckPost(ctx, request, attempt, opaqueKey, cmd, correlation, true, nil)
 	}
 	return err
 }
 
 func (d *DynamoDB) reserveAckPost(ctx context.Context, request privacy.Ref, attempt requesthttp.AckAttempt,
-	opaqueKey string, cmd requesthttp.AckCommand, correlation privacy.Correlation, denialOnly bool) error {
+	opaqueKey string, cmd requesthttp.AckCommand, correlation privacy.Correlation, denialOnly bool, flow *ackPostFlow) error {
 	if !validOpaqueRef(attempt.Session) || !validOpaqueRef(attempt.Actor) {
 		return privacy.Unauthorized
 	}
@@ -184,7 +185,10 @@ func (d *DynamoDB) reserveAckPost(ctx context.Context, request privacy.Ref, atte
 		return privacy.Conflict
 	}
 	reader.guards = append(reader.guards, types.TransactWriteItem{ConditionCheck: d.transitionCaseGuard(caseKey, row)})
-	return d.reserveAckPosting(ctx, &reader, pk, identity, delivery, attempt, session, opaqueKey, cmd, correlation, current.UpdatedAt, from, until)
+	if flow != nil && flow.check != nil {
+		return flow.check(reader.guards, before, session.ExpiresAt, until)
+	}
+	return d.reserveAckPosting(ctx, &reader, pk, identity, delivery, attempt, session, opaqueKey, cmd, correlation, current.UpdatedAt, from, until, flow)
 }
 
 func ackPostDenial(err error, code privacy.Code) error {
@@ -196,21 +200,63 @@ func ackPostDenial(err error, code privacy.Code) error {
 
 func (d *DynamoDB) reserveAckPosting(ctx context.Context, reader *deliveryGuardReader, pk string, identity deliveryIdentity,
 	delivery privateDelivery, attempt requesthttp.AckAttempt, session ackPostSession, opaqueKey string,
-	cmd requesthttp.AckCommand, correlation privacy.Correlation, respondedAt, from, until time.Time) error {
+	cmd requesthttp.AckCommand, correlation privacy.Correlation, respondedAt, from, until time.Time, flow *ackPostFlow) error {
 	budget, _ := ctx.Value(ackPostExecutionKey{}).(time.Duration)
 	integrationDeadline, bounded := ctx.Deadline()
-	if budget <= 0 || !bounded {
+	if budget <= 0 || !bounded || ctx.Err() != nil {
 		return privacy.Unavailable
 	}
+	baseGuards := reader.guards[:len(reader.guards):len(reader.guards)]
 	controlKey := ackPostControlKey(pk, identity)
 	control, err := d.get(ctx, controlKey)
 	if err != nil {
 		return err
 	}
-	owner := ackPostOwner{identity, session.ID, session.Channel, attempt.Fence, attempt.Invocation, "ACK_DELIVERY", "ACQUIRED"}
+	owner := ackPostOwner{identity, session.ID, session.Channel, attempt.Fence, attempt.Invocation, "ACK_DELIVERY", "ACQUIRED", 0}
+	if flow != nil {
+		owner.ControlNumber = 1
+	}
 	acquired, err := json.Marshal(owner)
-	if err != nil || !validOpaqueRef(attempt.Fence) || !validOpaqueRef(attempt.Invocation) ||
-		string(acquired) != text(control, "payload") {
+	if err != nil || !validOpaqueRef(attempt.Fence) || !validOpaqueRef(attempt.Invocation) {
+		return privacy.Conflict
+	}
+	if flow != nil && !flow.acquired {
+		if !initialAckControl(control, identity) {
+			return privacy.Conflict
+		}
+		var auth deliveryAckAuthorization
+		if err := reader.read(ctx, key(pk, "DELIVERY_ACK_AUTH#"+string(attempt.Invocation)), &auth); err != nil {
+			return ackPostDenial(err, privacy.Unavailable)
+		}
+		sample, err := d.sampleTransitionTime(ctx)
+		if err != nil {
+			return err
+		}
+		if sample.earliest.Before(session.ValidFrom) || sample.earliest.Before(from) {
+			return privacy.Unavailable
+		}
+		deadline, err := ackPostDeadline(sample, session.ExpiresAt, until, budget)
+		if err != nil {
+			return err
+		}
+		if auth.deliveryIdentity != identity || auth.InvocationID != attempt.Invocation ||
+			auth.AuthenticatedActor != session.Actor || auth.Channel != session.Channel ||
+			auth.AuthorityVersion == 0 || auth.AuthorityVersion != delivery.AuthorityVersion ||
+			auth.Issuer != deliveryAckIssuer || auth.Permission != session.Permission || !validOpaqueRef(auth.EvidenceID) ||
+			auth.AuthenticatedAt.IsZero() || auth.AuthenticatedAt.Before(respondedAt) ||
+			auth.AuthenticatedAt.Before(from) || auth.AuthenticatedAt.Before(session.ValidFrom) ||
+			auth.AuthenticatedAt.After(sample.earliest) {
+			return privacy.Conflict
+		}
+		if err := d.acquireAckControl(ctx, controlKey, control, owner, string(acquired), reader.guards,
+			minAckDeadline(deadline, integrationDeadline.Add(-budget), sample.started.Add(budget))); err != nil {
+			return err
+		}
+		// Releer desde la sesión bajo la propiedad confirmada; el control
+		// exacto vuelve a comprobarse antes de resolver cualquier resultado.
+		return d.reserveAckPost(ctx, identity.RequestID, attempt, opaqueKey, cmd, correlation, false, &ackPostFlow{acquired: true})
+	}
+	if string(acquired) != text(control, "payload") {
 		return privacy.Conflict
 	}
 
@@ -327,13 +373,7 @@ func (d *DynamoDB) reserveAckPosting(ctx context.Context, reader *deliveryGuardR
 		actions = append(actions, write)
 	}
 
-	envelope, err := json.Marshal(struct {
-		StatusCode int               `json:"statusCode"`
-		Headers    map[string]string `json:"headers"`
-		Body       string            `json:"body"`
-	}{http.StatusCreated, map[string]string{
-		"Cache-Control": "no-store", "Content-Type": "application/json", "X-Correlation-Id": string(correlation.ID()),
-	}, `{"acknowledgedAt":"` + ack.AcknowledgedAt.Format(time.RFC3339Nano) + `"}`})
+	envelope, err := requesthttp.EncodeAckCreated(ack.AcknowledgedAt, correlation)
 	if err != nil {
 		return privacy.Internal
 	}
@@ -369,11 +409,7 @@ func (d *DynamoDB) reserveAckPosting(ctx context.Context, reader *deliveryGuardR
 	if err != nil {
 		return err
 	}
-	for _, bound := range []time.Time{sendDeadline, integrationDeadline.Add(-budget), sendTime.started.Add(budget)} {
-		if bound.Before(deadline) {
-			deadline = bound
-		}
-	}
+	deadline = minAckDeadline(deadline, sendDeadline, integrationDeadline.Add(-budget), sendTime.started.Add(budget))
 	commitCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	if commitCtx.Err() != nil || !time.Now().Before(deadline) {
@@ -409,19 +445,27 @@ func (d *DynamoDB) reserveAckPosting(ctx context.Context, reader *deliveryGuardR
 		}
 		return nil
 	}
-	if guardErr := checkConfirmation(); guardErr != nil {
-		return guardErr
+	if flow == nil {
+		if guardErr := checkConfirmation(); guardErr != nil {
+			return guardErr
+		}
 	}
-	if err == nil {
-		return nil
-	}
-	if cancelled != nil {
+	if err != nil && cancelled != nil {
 		for _, reason := range cancelled.CancellationReasons {
 			if aws.ToString(reason.Code) == "TransactionConflict" {
+				if flow != nil {
+					return errAckPostCondition
+				}
 				return privacy.Conflict
 			}
 		}
 		return privacy.Unavailable
+	}
+	if err == nil && flow == nil {
+		return nil
+	}
+	if flow != nil {
+		return d.verifyAckPrepared(commitCtx, pk, attempt, opaqueKey, cmd, correlation, result, baseGuards, controlKey, reservationKey, string(raw), budget, checkConfirmation)
 	}
 	if err := d.confirmAckPosting(commitCtx, controlKey, reservationKey, string(raw)); err != nil {
 		return err
@@ -509,17 +553,28 @@ func mergeAckPostGuards(actions, guards []types.TransactWriteItem) ([]types.Tran
 
 // El comprobante y la propiedad deben coincidir en el mismo snapshot.
 func (d *DynamoDB) confirmAckPosting(ctx context.Context, control, receipt item, expected string) error {
+	raw, err := d.readAckProof(ctx, control, receipt)
+	if err != nil || raw != expected {
+		return privacy.Unavailable
+	}
+	return nil
+}
+
+func (d *DynamoDB) readAckProof(ctx context.Context, control, receipt item) (string, error) {
 	client, ok := d.client.(requestReadClient)
 	if !ok {
-		return privacy.Unavailable
+		return "", privacy.Unavailable
 	}
 	out, err := client.TransactGetItems(ctx, &dynamodb.TransactGetItemsInput{TransactItems: []types.TransactGetItem{
 		{Get: &types.Get{TableName: d.table, Key: control}},
 		{Get: &types.Get{TableName: d.table, Key: receipt}},
 	}})
-	if err != nil || out == nil || len(out.Responses) != 2 ||
-		text(out.Responses[0].Item, "payload") != expected || text(out.Responses[1].Item, "payload") != expected {
-		return privacy.Unavailable
+	if err != nil || out == nil || len(out.Responses) != 2 {
+		return "", privacy.Unavailable
 	}
-	return nil
+	raw := text(out.Responses[0].Item, "payload")
+	if raw == "" || raw != text(out.Responses[1].Item, "payload") {
+		return "", privacy.Unavailable
+	}
+	return raw, nil
 }

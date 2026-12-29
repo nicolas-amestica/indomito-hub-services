@@ -23,7 +23,9 @@ type ackPostFaultClient struct {
 	before     func()
 	after      func()
 	afterProof func()
+	afterRead  func(item)
 	loseReply  bool
+	failProof  bool
 	commit     func(context.Context, *dynamodb.TransactWriteItemsInput, ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error)
 }
 
@@ -45,6 +47,9 @@ func (c *ackPostFaultClient) TransactWriteItems(ctx context.Context, in *dynamod
 }
 
 func (c *ackPostFaultClient) TransactGetItems(ctx context.Context, in *dynamodb.TransactGetItemsInput, options ...func(*dynamodb.Options)) (*dynamodb.TransactGetItemsOutput, error) {
+	if c.failProof {
+		return nil, errors.New("comprobante sintético no disponible")
+	}
 	out, err := c.Client.TransactGetItems(ctx, in, options...)
 	if err == nil && c.afterProof != nil {
 		c.afterProof()
@@ -52,9 +57,24 @@ func (c *ackPostFaultClient) TransactGetItems(ctx context.Context, in *dynamodb.
 	return out, err
 }
 
+func (c *ackPostFaultClient) GetItem(ctx context.Context, in *dynamodb.GetItemInput, options ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	out, err := c.Client.GetItem(ctx, in, options...)
+	if err == nil && c.afterRead != nil {
+		c.afterRead(in.Key)
+	}
+	return out, err
+}
+
 func TestDynamoDBLocalAckPostHTTP(t *testing.T) {
 	for _, name := range []string{
 		"ordinary", "neutral",
+		"ordinary/prepared/race", "neutral/prepared/lost_acquire",
+		"ordinary/prepared/lost_posting", "neutral/prepared/lost_final",
+		"neutral/prepared/hash_pair",
+		"ordinary/prepared/hash", "neutral/prepared/expired", "ordinary/prepared/revoked",
+		"neutral/prepared/foreign", "ordinary/prepared/unproven",
+		"ordinary/prepared/order", "neutral/prepared/final_revocation",
+		"ordinary/prepared/auth_guard", "neutral/prepared/auth_guard",
 		"ordinary/first_commit_in_flight/session", "ordinary/first_commit_in_flight/authority",
 		"neutral/first_commit_in_flight/session", "neutral/first_commit_in_flight/authority",
 	} {
@@ -125,7 +145,9 @@ func TestDynamoDBLocalAckPostHTTP(t *testing.T) {
 				put(t, deliveryRow(t, key("DELIVERY_SESSION", string(session.ID)), session))
 				a := requesthttp.AckAttempt{Session: session.ID, Actor: session.Actor, Channel: session.Channel,
 					Fence: ref(), Invocation: invocation, Generation: identity.Generation}
-				put(t, deliveryRow(t, ackPostControlKey(f.pk, identity), ackPostOwner{identity, a.Session, a.Channel, a.Fence, a.Invocation, "ACK_DELIVERY", "ACQUIRED"}))
+				if !strings.HasPrefix(scenario, "prepared/") {
+					put(t, deliveryRow(t, ackPostControlKey(f.pk, identity), ackPostOwner{identity, a.Session, a.Channel, a.Fence, a.Invocation, "ACK_DELIVERY", "ACQUIRED", 0}))
+				}
 				return a, session
 			}
 			executionCtx, cancel := context.WithTimeout(ctx, time.Minute)
@@ -180,6 +202,15 @@ func TestDynamoDBLocalAckPostHTTP(t *testing.T) {
 					t.Fatalf("el rechazo dejó eventos en el outbox: %v", err)
 				}
 			}
+			if strings.HasPrefix(scenario, "prepared/") {
+				testPreparedAckHTTP(t, preparedAckFixture{
+					ctx: WithAckPostExecution(executionCtx, 3*time.Second), store: store, fault: fault,
+					put: put, control: control, identity: identity, attempt: a, session: session,
+					now: &now, authority: f.authority, opaqueKey: firstKey,
+				}, expirySource)
+				return
+			}
+
 			expect(t, a, firstKey, current.Version, privacy.Unavailable)
 			assertNoAck(t, a)
 			requestCtx = WithAckPostExecution(executionCtx, budget)
@@ -623,5 +654,374 @@ func TestDynamoDBLocalAckPostHTTP(t *testing.T) {
 			}
 
 		})
+	}
+}
+
+type preparedAckFixture struct {
+	ctx       context.Context
+	store     *DynamoDB
+	fault     *ackPostFaultClient
+	put       func(*testing.T, item)
+	control   item
+	identity  deliveryIdentity
+	attempt   requesthttp.AckAttempt
+	session   ackPostSession
+	now       *time.Time
+	authority item
+	opaqueKey string
+}
+
+func testPreparedAckHTTP(t *testing.T, f preparedAckFixture, scenario string) {
+	t.Helper()
+	post := requesthttp.NewPreparedAckPost(f.store.PrepareAckPost)
+	invoke := func(ctx context.Context, attempt requesthttp.AckAttempt, version uint64) error {
+		body := fmt.Sprintf(`{"deliveryId":%q,"responseVersion":%d,"ordinals":[]}`, f.identity.DeliveryID, version)
+		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		r.SetPathValue("id", string(f.identity.RequestID))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Idempotency-Key", f.opaqueKey)
+		r.Header.Set("X-Invocation-Id", string(attempt.Invocation))
+		w := httptest.NewRecorder()
+		w.Code = 0
+		err := post(w, r.WithContext(ctx))
+		if w.Code != 0 || w.Body.Len() != 0 || len(w.Header()) != 0 {
+			t.Error("el adaptador escribió el sobre HTTP")
+		}
+		return err
+	}
+	private := func(a requesthttp.AckAttempt) context.Context {
+		return requesthttp.WithAckIngress(f.ctx, requesthttp.AckIngress{
+			Session: a.Session, Actor: a.Actor, Channel: a.Channel, Invocation: a.Invocation, Generation: a.Generation,
+		})
+	}
+	a := f.attempt
+	version := f.identity.ResponseVersion
+	if err := invoke(private(a), a, version); !errors.Is(err, privacy.Conflict) {
+		t.Fatalf("control ausente: %v", err)
+	}
+	if row, err := f.store.get(f.ctx, f.control); err != nil || len(row) != 0 {
+		t.Fatalf("se creó un control ausente: %v", err)
+	}
+	f.put(t, deliveryRow(t, f.control, ackInitialControl{f.identity, "AVAILABLE", 0}))
+	for _, test := range []struct {
+		ctx     context.Context
+		version uint64
+		want    error
+	}{
+		{requesthttp.WithAckAttempt(f.ctx, a), version, privacy.Unauthorized},
+		{private(a), version - 1, privacy.Conflict},
+	} {
+		if err := invoke(test.ctx, a, test.version); !errors.Is(err, test.want) {
+			t.Fatalf("esperaba %v, obtuve %v", test.want, err)
+		}
+		row, err := f.store.get(f.ctx, f.control)
+		if err != nil || !initialAckControl(row, f.identity) {
+			t.Fatalf("rechazo ocupó el control: %v", err)
+		}
+	}
+
+	pk := text(f.control, "PK")
+	if scenario == "auth_guard" {
+		authKey := key(pk, "DELIVERY_ACK_AUTH#"+string(a.Invocation))
+		original, err := f.store.get(f.ctx, authKey)
+		var auth deliveryAckAuthorization
+		if err != nil || !decodeDeliveryPayload(text(original, "payload"), maxDeliveryPayload, &auth) {
+			t.Fatalf("atestación sintética inválida: %v", err)
+		}
+		auth.Channel = privacy.NewCorrelation().ID()
+		discordant := deliveryRow(t, authKey, auth)
+		missing := a
+		missing.Invocation = privacy.NewCorrelation().ID()
+		assertRejected := func(attempt requesthttp.AckAttempt, want error) {
+			t.Helper()
+			if err := invoke(private(attempt), attempt, version); !errors.Is(err, want) {
+				t.Fatalf("esperaba %v, obtuve %v", want, err)
+			}
+			row, err := f.store.get(f.ctx, f.control)
+			if err != nil || !initialAckControl(row, f.identity) {
+				t.Fatalf("la atestación inválida ocupó el control: %v", err)
+			}
+			for _, prefix := range []string{"DELIVERY_ACK_ACQUIRE#", "DELIVERY_ACK_POST#"} {
+				row, err := f.store.get(f.ctx, key(pk, prefix+string(attempt.Invocation)))
+				if err != nil || len(row) != 0 {
+					t.Fatalf("la atestación inválida dejó un comprobante: %v", err)
+				}
+			}
+		}
+		assertRejected(missing, privacy.Unavailable)
+		f.put(t, discordant)
+		assertRejected(a, privacy.Conflict)
+		f.put(t, original)
+		changed := false
+		f.fault.commit = func(ctx context.Context, in *dynamodb.TransactWriteItemsInput, options ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+			for _, action := range in.TransactItems {
+				if action.Update != nil && aws.ToString(action.Update.UpdateExpression) == "SET #field = :acquired" {
+					f.put(t, discordant)
+					changed = true
+				}
+			}
+			return f.fault.Client.TransactWriteItems(ctx, in, options...)
+		}
+		assertRejected(a, privacy.Conflict)
+		if !changed {
+			t.Fatal("la atestación no cambió antes del CAS")
+		}
+		f.fault.commit = nil
+		f.put(t, original)
+	}
+	if scenario == "unproven" {
+		f.fault.loseReply, f.fault.failProof = true, true
+		if err := invoke(private(a), a, version); !errors.Is(err, privacy.Unavailable) {
+			t.Fatalf("adquisición incierta: %v", err)
+		}
+		row, err := f.store.get(f.ctx, f.control)
+		var owner ackPostOwner
+		if err != nil || !decodeDeliveryPayload(text(row, "payload"), maxDeliveryPayload, &owner) ||
+			owner.State != "ACQUIRED" || owner.Invocation != a.Invocation || owner.ControlNumber != 1 {
+			t.Fatalf("la adquisición incierta no conservó la cuarentena: %v", err)
+		}
+		if err := invoke(private(a), a, version); !errors.Is(err, privacy.Conflict) {
+			t.Fatalf("el retry adoptó la cuarentena: %v", err)
+		}
+		return
+	}
+	if scenario == "foreign" {
+		// Una reserva adquirida para la misma invocación, pero con otro fence,
+		// no prueba que la llamada actual haya adquirido el control.
+		f.put(t, deliveryRow(t, f.control, ackPostOwner{
+			f.identity, a.Session, a.Channel, a.Fence, a.Invocation, "ACK_DELIVERY", "ACQUIRED", 1,
+		}))
+		if err := invoke(private(a), a, version); !errors.Is(err, privacy.Conflict) {
+			t.Fatalf("intento ajeno: %v", err)
+		}
+		if row, err := f.store.get(f.ctx, key(pk, "DELIVERY_ACK_POST#"+string(a.Invocation))); err != nil || len(row) != 0 {
+			t.Fatalf("intento ajeno reservó la salida: %v", err)
+		}
+		return
+	}
+	if scenario == "race" {
+		other := a
+		other.Invocation = privacy.NewCorrelation().ID()
+		var auth deliveryAckAuthorization
+		row, err := f.store.get(f.ctx, key(pk, "DELIVERY_ACK_AUTH#"+string(a.Invocation)))
+		if err != nil || !decodeDeliveryPayload(text(row, "payload"), maxDeliveryPayload, &auth) {
+			t.Fatalf("atestación sintética inválida: %v", err)
+		}
+		auth.InvocationID, auth.EvidenceID = other.Invocation, privacy.NewCorrelation().ID()
+		f.put(t, deliveryRow(t, key(pk, "DELIVERY_ACK_AUTH#"+string(other.Invocation)), auth))
+		arrived, release := make(chan struct{}, 2), make(chan struct{})
+		f.fault.commit = func(ctx context.Context, in *dynamodb.TransactWriteItemsInput, options ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+			for _, action := range in.TransactItems {
+				if action.Update != nil && aws.ToString(action.Update.UpdateExpression) == "SET #field = :acquired" {
+					arrived <- struct{}{}
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+			}
+			return f.fault.Client.TransactWriteItems(ctx, in, options...)
+		}
+		results := make(chan error, 2)
+		go func() { results <- invoke(private(a), a, version) }()
+		go func() { results <- invoke(private(other), other, version) }()
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+		synchronized := true
+		for range 2 {
+			select {
+			case <-arrived:
+			case <-timer.C:
+				synchronized = false
+			}
+			if !synchronized {
+				break
+			}
+		}
+		close(release)
+		first, second := <-results, <-results
+		if first != nil {
+			first, second = second, first
+		}
+		if !synchronized || first != nil || !errors.Is(second, privacy.Conflict) {
+			t.Fatalf("la carrera debe producir un solo ganador: %v, %v", first, second)
+		}
+		return
+	}
+
+	var want error
+	lostReplies := 0
+	proofs := 0
+	revokedBetweenReads := false
+	readResultAfterProof := false
+	f.fault.afterProof = func() { proofs++ }
+	switch scenario {
+	case "order":
+		var resultRead, serviceRead, auditRead bool
+		f.fault.afterRead = func(primary item) {
+			sk := text(primary, "SK")
+			switch {
+			case strings.HasPrefix(sk, "DELIVERY_ACK_RESULT#"):
+				resultRead = true
+			case strings.HasPrefix(sk, "DELIVERY_SERVICE#"):
+				serviceRead = true
+			case strings.HasPrefix(sk, "DELIVERY_ACK_AUDIT#"):
+				auditRead = true
+			default:
+				return
+			}
+			if proofs == 0 {
+				t.Errorf("se consultó una fila de salida antes de confirmar la adquisición")
+			}
+		}
+		t.Cleanup(func() {
+			if !resultRead || !serviceRead || !auditRead {
+				t.Error("faltaron lecturas de salida bajo el fence")
+			}
+		})
+	case "final_revocation":
+		want = privacy.Unauthorized
+		f.fault.afterRead = func(primary item) {
+			if proofs != 2 || revokedBetweenReads || text(primary, "PK") != "DELIVERY_SESSION" {
+				return
+			}
+			revokedBetweenReads = true
+			revoked := f.session
+			revoked.Revoked = true
+			// La lectura final ya obtuvo la sesión vigente; las demás
+			// lecturas aún no se ejecutan.
+			f.put(t, deliveryRow(t, primary, revoked))
+		}
+	case "lost_acquire", "lost_posting", "lost_final":
+		if scenario == "lost_final" {
+			want = privacy.Unavailable
+		}
+		f.fault.commit = func(ctx context.Context, in *dynamodb.TransactWriteItemsInput, options ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+			phase := "lost_final"
+			for _, action := range in.TransactItems {
+				if action.Update == nil {
+					continue
+				}
+				switch aws.ToString(action.Update.UpdateExpression) {
+				case "SET #field = :acquired":
+					phase = "lost_acquire"
+				case "SET #field = :posting":
+					phase = "lost_posting"
+				}
+			}
+			out, err := f.fault.Client.TransactWriteItems(ctx, in, options...)
+			if err == nil && phase == scenario {
+				lostReplies++
+				return nil, errors.New("respuesta de DynamoDB perdida")
+			}
+			return out, err
+		}
+	case "expired", "revoked", "hash", "hash_pair":
+		f.fault.afterRead = func(primary item) {
+			if proofs == 2 && strings.HasPrefix(text(primary, "SK"), "DELIVERY_ACK_RESULT#") {
+				readResultAfterProof = true
+			}
+		}
+		writes := 0
+		f.fault.after = func() {
+			writes++
+			if writes != 2 {
+				return
+			}
+			switch scenario {
+			case "expired":
+				*f.now = f.session.ExpiresAt
+			case "revoked":
+				revoked := maps.Clone(f.authority)
+				revoked["payload"] = stringValue(strings.Replace(text(revoked, "payload"), `"Revoked":false`, `"Revoked":true`, 1))
+				f.put(t, revoked)
+			case "hash", "hash_pair":
+				row, err := f.store.get(f.ctx, f.control)
+				var posting ackPosting
+				if err != nil || !decodeDeliveryPayload(text(row, "payload"), maxDeliveryPayload, &posting) {
+					t.Fatalf("POSTING no verificable: %v", err)
+				}
+				mutated := strings.Repeat("0", 64)
+				if posting.ResponseHash == mutated {
+					t.Fatal("la mutación debe diferir del hash del sobre")
+				}
+				posting.ResponseHash = mutated
+				f.put(t, deliveryRow(t, f.control, posting))
+				if scenario == "hash_pair" {
+					f.put(t, deliveryRow(t, key(pk, "DELIVERY_ACK_POST#"+string(a.Invocation)), posting))
+				}
+			}
+		}
+		want = map[string]error{"expired": privacy.TokenExpired, "revoked": privacy.NotFound, "hash": privacy.Unavailable, "hash_pair": privacy.Unavailable}[scenario]
+	}
+	err := invoke(private(a), a, version)
+	if !errors.Is(err, want) {
+		t.Fatalf("esperaba %v, obtuve %v", want, err)
+	}
+	if scenario == "lost_final" {
+		var code privacy.Code
+		if !errors.As(err, &code) || code.HTTPStatus() != http.StatusServiceUnavailable {
+			t.Fatalf("la confirmación incierta debe corresponder a HTTP 503: %v", err)
+		}
+	}
+	if scenario == "final_revocation" && !revokedBetweenReads {
+		t.Fatal("la revocación no ocurrió entre las lecturas finales")
+	}
+	row, err := f.store.get(f.ctx, f.control)
+	var posting ackPosting
+	if err != nil || !decodeDeliveryPayload(text(row, "payload"), maxDeliveryPayload, &posting) ||
+		posting.State != "POSTING" || posting.ControlNumber != 1 || posting.Fence == a.Fence || posting.Invocation != a.Invocation {
+		t.Fatalf("POSTING durable inválido: %v", err)
+	}
+	if scenario == "hash_pair" && !readResultAfterProof {
+		t.Fatal("la mutación coincidente debe superar la lectura de comprobantes y verificar el sobre")
+	}
+	if scenario == "hash" && readResultAfterProof {
+		t.Fatal("los comprobantes discrepantes deben rechazarse antes de reconstruir el sobre")
+	}
+	if !strings.HasPrefix(scenario, "lost_") {
+		return
+	}
+	if lostReplies != 1 || proofs != 2 {
+		t.Fatalf("esperaba una pérdida aislada y dos lecturas de propiedad, obtuve %d y %d", lostReplies, proofs)
+	}
+	acquisitionKey := key(pk, "DELIVERY_ACK_ACQUIRE#"+string(a.Invocation))
+	acquisition, err := f.store.get(f.ctx, acquisitionKey)
+	owner := posting.ackPostOwner
+	owner.State = "ACQUIRED"
+	var acquired ackPostOwner
+	if err != nil || !decodeDeliveryPayload(text(acquisition, "payload"), maxDeliveryPayload, &acquired) || acquired != owner {
+		t.Fatalf("el comprobante de adquisición no pertenece al mismo intento: %v", err)
+	}
+	reservationKey := key(pk, "DELIVERY_ACK_POST#"+string(a.Invocation))
+	reservation, err := f.store.get(f.ctx, reservationKey)
+	if err != nil || text(reservation, "payload") != text(row, "payload") {
+		t.Fatalf("el comprobante de reserva no coincide con POSTING: %v", err)
+	}
+	if err := invoke(private(a), a, version); !errors.Is(err, privacy.Conflict) {
+		t.Fatalf("el reintento adoptó la reserva: %v", err)
+	}
+	for _, before := range []item{row, reservation, acquisition} {
+		after, err := f.store.get(f.ctx, key(text(before, "PK"), text(before, "SK")))
+		if err != nil || text(after, "payload") != text(before, "payload") {
+			t.Fatalf("el reintento alteró la propiedad durable: %v", err)
+		}
+	}
+	for _, query := range []dynamodb.QueryInput{
+		{
+			KeyConditionExpression:    aws.String("PK = :pk AND begins_with(SK, :prefix)"),
+			ExpressionAttributeValues: item{":pk": stringValue(pk), ":prefix": stringValue("DELIVERY_ACK#")},
+		},
+		{
+			KeyConditionExpression:    aws.String("PK = :pk"),
+			ExpressionAttributeValues: item{":pk": stringValue(privacyOutboxPK)},
+		},
+	} {
+		query.TableName, query.ConsistentRead = f.store.table, aws.Bool(true)
+		out, err := f.fault.Query(f.ctx, &query)
+		if err != nil || len(out.Items) != 1 {
+			t.Fatalf("esperaba una sola evidencia y un solo evento: %v", err)
+		}
 	}
 }
