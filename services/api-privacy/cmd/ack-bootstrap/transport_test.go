@@ -4,18 +4,16 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"ind-hub-api-gox-sls-pri-gh/services/api-privacy/internal/ackruntime"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
-
-type testTransport func(*http.Request) (*http.Response, error)
-
-func (transport testTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	return transport(req)
-}
 
 type incompleteConfirmation struct{}
 
@@ -24,7 +22,6 @@ func (incompleteConfirmation) Read([]byte) (int, error) {
 }
 
 func TestInvocationContract(t *testing.T) {
-	const payload = testEnvelope
 	for _, tc := range []struct {
 		name    string
 		status  int
@@ -37,55 +34,92 @@ func TestInvocationContract(t *testing.T) {
 		{"cas-uncertain", 202, strings.NewReader(""), 0, errors.New("uncertain"), true},
 		{"truncated", 202, incompleteConfirmation{}, 2, nil, false},
 		{"unframed", 202, strings.NewReader(""), -1, nil, false},
-		{"oversized", 202, strings.NewReader(strings.Repeat("x", maxConfirmation+1)), maxConfirmation + 1, nil, false},
+		{"oversized", 202, strings.NewReader(strings.Repeat("x", (4<<10)+1)), (4 << 10) + 1, nil, false},
 		{"status", 200, strings.NewReader(""), 0, nil, false},
+		{"permission-uncertain", 0, nil, 0, nil, false},
+		{"substituted", 202, strings.NewReader(""), 0, nil, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			payload := testEnvelope
+			if tc.name == "substituted" {
+				payload = string(probeEnvelope(http.StatusNotFound))
+			}
+			var mu sync.Mutex
 			var order []string
-			api, err := newRuntimeAPI("localhost:9001")
+			record := func(step string) {
+				mu.Lock()
+				defer mu.Unlock()
+				order = append(order, step)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				record(req.URL.Path)
+				switch req.URL.Path {
+				case next:
+					w.Header().Set(requestIDHeader, testID)
+					w.Header().Set(deadlineHeader, "4102444800000")
+					w.Header().Set(traceHeader, testTrace)
+					_, _ = io.WriteString(w, testEvent)
+				case response:
+					checkPost(t, req, payload)
+					if tc.length < 0 {
+						conn, rw, err := http.NewResponseController(w).Hijack()
+						if err != nil {
+							t.Error(err)
+							return
+						}
+						_, _ = rw.WriteString("HTTP/1.1 202 Accepted\r\nConnection: close\r\n\r\n")
+						_ = rw.Flush()
+						_ = conn.Close()
+						return
+					}
+					w.Header().Set("Content-Length", strconv.FormatInt(tc.length, 10))
+					w.WriteHeader(tc.status)
+					_, _ = io.Copy(w, tc.body)
+				default:
+					t.Error("ruta inesperada")
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}
+			}))
+			defer server.Close()
+			api, err := newRuntimeAPI(server.Listener.Addr().String())
 			if err != nil {
 				t.Fatal(err)
 			}
-			api.client.Transport = testTransport(func(req *http.Request) (*http.Response, error) {
-				order = append(order, req.URL.Path)
-				switch req.URL.Path {
-				case next:
-					h := make(http.Header)
-					h.Set(requestIDHeader, testID)
-					h.Set(deadlineHeader, "4102444800000")
-					h.Set(traceHeader, testTrace)
-					return &http.Response{StatusCode: http.StatusOK, Header: h, Body: io.NopCloser(strings.NewReader(testEvent))}, nil
-				case response:
-					checkPost(t, req, payload)
-					_ = req.Body.Close()
-					if req.GetBody != nil || req.URL.Host != "localhost:9001" {
-						t.Error("POST reproducible o dirigido a otro host")
-					}
-					return &http.Response{StatusCode: tc.status, Body: io.NopCloser(tc.body), ContentLength: tc.length}, nil
-				default:
-					t.Fatalf("ruta inesperada: %s", req.URL.Path)
-					return nil, errRuntime
-				}
-			})
 			err = api.invoke(func(ctx context.Context, invocation invocation) (preparedResponse, error) {
 				deadline, ok := ctx.Deadline()
 				if !ok || deadline.UnixMilli() != 4102444800000 || invocation.id != testID ||
 					invocation.trace != testTrace || string(invocation.event) != testEvent {
 					t.Fatal("metadatos de invocación inesperados")
 				}
-				return preparedResponse{envelope: []byte(payload), finalize: func(_ context.Context, proof acceptance) error {
-					order = append(order, "cas")
-					if proof.requestID != testID || proof.envelopeHash != sha256.Sum256([]byte(payload)) {
+				finalize := func(_ context.Context, proof acceptance) error {
+					record("cas")
+					if !proof.Describes(testID, sha256.Sum256([]byte(payload))) {
 						t.Error("finalización vinculada a otro POST")
 					}
 					return tc.casErr
-				}}, nil
+				}
+				prepared := preparedResponse{envelope: []byte(testEnvelope), authorize: func(_ context.Context, inv ackruntime.Invocation, hash [sha256.Size]byte) (authorizedResponse, error) {
+					record("permission")
+					if inv.ID() != testID || hash != sha256.Sum256([]byte(testEnvelope)) {
+						t.Fatal("permiso solicitado para otro sobre")
+					}
+					if tc.name == "permission-uncertain" {
+						return authorizedResponse{}, errors.New("permiso incierto")
+					}
+					return authorizedResponse{Envelope: []byte(payload), Output: inv.Output(sha256.Sum256([]byte(payload)), nil), Finalize: finalize}, nil
+				}}
+				return prepared, nil
 			})
-			want := []string{next, response}
+			want := []string{next, "permission"}
+			if tc.name != "permission-uncertain" {
+				want = append(want, response)
+			}
 			if tc.wantCAS {
 				want = append(want, "cas")
 			}
-			if !reflect.DeepEqual(order, want) || (err == nil) != (tc.name == "accepted") {
+			mu.Lock()
+			defer mu.Unlock()
+			if !reflect.DeepEqual(order, want) || (err == nil) != (tc.name == "accepted" || tc.name == "substituted") {
 				t.Fatalf("orden %v, error %v, orden esperado %v", order, err, want)
 			}
 		})

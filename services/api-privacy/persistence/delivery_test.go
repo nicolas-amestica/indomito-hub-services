@@ -35,7 +35,7 @@ type deliveryFixture struct {
 	now                                                  time.Time
 	rows                                                 map[string]item
 	active, receipt, authority, ack, ackAuth, link, cert item
-	manifest, delivery                                   item
+	manifest, delivery, ackControl, ackAcceptance        item
 }
 
 func deliveryRow(t *testing.T, primary item, payload any) item {
@@ -143,6 +143,27 @@ func newDeliveryFixture(t *testing.T, mode string, neutral bool, parts int) deli
 		AuthenticatedActor: recipient, Channel: response.Channel, AuthorityVersion: response.AuthorityVersion,
 		Issuer: deliveryAckIssuer, Permission: "ACK_DELIVERY", AuthenticatedAt: ack.AcknowledgedAt,
 	})
+	if mode == "NONE" {
+		invocation := privacy.Ref("00000000-0000-4000-8000-000000000001")
+		release := ackReleasedControl{ackInitialControl{identity, "AVAILABLE", 1}, invocation}
+		correlation := privacy.NewCorrelation()
+		envelope, err := requesthttp.EncodeAckCreated(ack.AcknowledgedAt, correlation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		posting := ackPosting{
+			ackPostOwner: ackPostOwner{deliveryIdentity: identity, Session: ref(), Channel: response.Channel,
+				Fence: ref(), Invocation: ack.AuthenticatedInvocation, Operation: "ACK_DELIVERY", State: "POSTING",
+				ControlNumber: 1, RuntimeInvocation: invocation},
+			Reservation: ref(), Correlation: correlation.ID(), ResponseHash: ackPostHash(envelope),
+		}
+		f.ackControl = deliveryRow(t, ackPostControlKey(f.pk, identity), release)
+		f.ackAcceptance = deliveryRow(t, key(f.pk, "DELIVERY_ACK_ACCEPT#"+string(invocation)),
+			ackAccepted{Decision: ackSendDecision{Posting: posting, Class: "SUCCESS", ResponseHash: posting.ResponseHash, Permit: true}, Release: release})
+		for _, row := range []item{f.ackControl, f.ackAcceptance} {
+			f.rows[deliveryRowIndex(row)] = row
+		}
+	}
 	f.delivery = deliveryRow(t, key(f.pk, "DELIVERY#"+suffix), delivery)
 	for _, row := range []item{
 		f.active, f.authority, f.ack, f.ackAuth, f.link,
@@ -193,11 +214,12 @@ func TestCloseDeliveryEvidence(t *testing.T) {
 			f := newDeliveryFixture(t, mode, neutral, 2)
 			now := f.now
 			var failedRead bool
+			var unreadableRow string
 			store, err := NewDynamoDBWithTransitionTime(testClient{get: func(in *dynamodb.GetItemInput) (*dynamodb.GetItemOutput, error) {
 				if !aws.ToBool(in.ConsistentRead) {
 					t.Fatal("expected consistent reads")
 				}
-				if failedRead {
+				if failedRead || deliveryRowIndex(in.Key) == unreadableRow {
 					return nil, errors.New("synthetic unavailable read")
 				}
 				return &dynamodb.GetItemOutput{Item: f.rows[deliveryRowIndex(in.Key)]}, nil
@@ -228,6 +250,20 @@ func TestCloseDeliveryEvidence(t *testing.T) {
 				}
 			}
 			load(nil)
+			if mode == "NONE" {
+				var proof ackAccepted
+				decodeDeliveryFixture(t, f.ackAcceptance, &proof)
+				f.rows[deliveryRowIndex(f.ackControl)] = deliveryRow(t, f.ackControl, proof.Decision)
+				load(privacy.Conflict)
+				f.rows[deliveryRowIndex(f.ackControl)] = f.ackControl
+				for _, target := range []item{f.ackControl, f.ackAcceptance} {
+					unreadableRow = deliveryRowIndex(target)
+					load(privacy.Conflict)
+				}
+				unreadableRow = ""
+				load(nil)
+			}
+
 			for _, field := range []string{"decisionVersion", "decisionResponseVersion", "decisionDeliveryMode", "decisionDeliveryPlan", "decisionDeliveryRecipient", "decisionDeliveryChannel"} {
 				original := f.caseBinding[field]
 				delete(f.caseBinding, field)
@@ -803,7 +839,7 @@ func TestDynamoDBLocalCloseDelivery(t *testing.T) {
 					t.Fatal(err)
 				}
 				handler := requesthttp.NewTransitionHandler(httpStore.ApplyTransition)
-				post := func(code privacy.Code) {
+				post := func(code privacy.Code, wantSamples int) {
 					t.Helper()
 					samples = 0
 					req := httptest.NewRequestWithContext(requesthttp.WithTransitionAttempt(ctx, current.AssignedTo, op),
@@ -813,14 +849,21 @@ func TestDynamoDBLocalCloseDelivery(t *testing.T) {
 					response := httptest.NewRecorder()
 					handler.ServeHTTP(response, req)
 					assertPrivacyHTTPError(t, response, code)
-					if samples != 1 {
-						t.Fatalf("expected one delivery time sample during CLOSE, got %d", samples)
+					if samples != wantSamples {
+						t.Fatalf("expected %d delivery time samples during CLOSE, got %d", wantSamples, samples)
 					}
 					assertUnchanged(t)
 				}
-				post(privacy.Unavailable)
+				post(privacy.Unavailable, 1)
 				clockErr = nil
-				post(privacy.Conflict)
+				post(privacy.Conflict, 1)
+				if mode == "NONE" {
+					var accepted ackAccepted
+					decodeDeliveryFixture(t, f.ackAcceptance, &accepted)
+					put(deliveryRow(t, f.ackControl, accepted.Decision))
+					post(privacy.Conflict, 0)
+					put(f.ackControl)
+				}
 			})
 			eligible, err := prepare()
 			if err != nil {
@@ -834,6 +877,33 @@ func TestDynamoDBLocalCloseDelivery(t *testing.T) {
 			}
 			assertStaleGuard(eligible, row)
 			put(row)
+			if mode == "NONE" {
+				var accepted ackAccepted
+				decodeDeliveryFixture(t, f.ackAcceptance, &accepted)
+				put(deliveryRow(t, f.ackControl, accepted.Decision))
+				assertStaleGuard(eligible, f.ackControl)
+				assertBlocked()
+				put(f.ackControl)
+
+				for _, target := range []item{f.ackControl, f.ackAcceptance} {
+					remove(target)
+					assertStaleGuard(eligible, target)
+					assertBlocked()
+					put(target)
+				}
+				accepted.Decision.ResponseHash = strings.Repeat("0", 64)
+				put(deliveryRow(t, f.ackAcceptance, accepted))
+				assertStaleGuard(eligible, f.ackAcceptance)
+				assertBlocked()
+				put(f.ackAcceptance)
+
+				revoked := maps.Clone(f.authority)
+				revoked["ackRevocation"] = stringValue("REVOCATION_REQUESTED")
+				put(revoked)
+				assertStaleGuard(eligible, f.authority)
+				assertBlocked()
+				put(f.authority)
+			}
 
 			for _, field := range []string{"decisionVersion", "decisionResponseVersion", "decisionDeliveryMode", "decisionDeliveryPlan", "decisionDeliveryRecipient", "decisionDeliveryChannel"} {
 				changed := maps.Clone(row)

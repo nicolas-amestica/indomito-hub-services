@@ -6,14 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"io"
-	"net"
 	"net/http"
-	"net/url"
 	"os"
-	"regexp"
 	"strconv"
 	"time"
+
+	"ind-hub-api-gox-sls-pri-gh/services/api-privacy/internal/ackruntime"
+	"ind-hub-api-gox-sls-pri-gh/services/api-privacy/persistence"
 )
 
 const (
@@ -23,66 +22,49 @@ const (
 	traceHeader     = "Lambda-Runtime-Trace-Id"
 	traceEnv        = "_X_AMZN_TRACE_ID"
 	maxPayload      = 6 << 20
-	maxConfirmation = 4 << 10
+
 	errorTimeout    = 2 * time.Second
 	initError       = `{"errorType":"BootstrapInitializationError","errorMessage":"Initialization failed"}`
 	invocationError = `{"errorType":"BootstrapInvocationError","errorMessage":"Invocation failed"}`
 )
 
 var (
-	validRequestID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
-	errRuntime     = errors.New("runtime exchange failed")
+	errRuntime           = errors.New("runtime exchange failed")
+	errAckOutputOccupied = errors.New("acknowledgement output remains occupied")
 )
 
 type invocation struct {
 	id, trace string
 	event     []byte
+	runtime   ackruntime.Invocation
 }
 
-// preparedResponse solo procede de la frontera privada. El finalizador devuelve nil
-// únicamente si puede demostrar el commit durable para el permiso y el sobre exactos.
 type preparedResponse struct {
-	envelope []byte
-	finalize func(context.Context, acceptance) error
+	envelope  []byte
+	authorize func(context.Context, ackruntime.Invocation, [sha256.Size]byte) (authorizedResponse, error)
 }
 
-type acceptance struct {
-	requestID    string
-	envelopeHash [sha256.Size]byte
-}
+// authorizedResponse contiene el sobre exacto autorizado, incluida una posible
+// sustitución cercada. El finalizador debe demostrar su commit durable.
+type authorizedResponse = persistence.AckAuthorizedOutput
+
+type acceptance = ackruntime.Acceptance
 
 type prepareResponse func(context.Context, invocation) (preparedResponse, error)
 
-type runtimeAPI struct {
-	base   string
-	client *http.Client
-}
+type runtimeAPI struct{ *ackruntime.Runtime }
 
 func main() {
-	// La integración productiva se incorporará cuando exista un finalizador durable.
+	// El ingreso requiere un proveedor de identidad y límites acreditados antes de habilitarse.
 	os.Exit(run(os.Getenv("AWS_LAMBDA_RUNTIME_API"), nil))
 }
 
 func newRuntimeAPI(authority string) (*runtimeAPI, error) {
-	host, port, err := net.SplitHostPort(authority)
-	number, portErr := strconv.ParseUint(port, 10, 16)
-	base := "http://" + authority
-	parsed, parseErr := url.Parse(base)
-	if err != nil || host == "" || portErr != nil || number == 0 ||
-		parseErr != nil || parsed.Host != authority || parsed.User != nil {
-		return nil, errRuntime
+	api, err := ackruntime.New(authority)
+	if err != nil {
+		return nil, err
 	}
-	// Cada intercambio usa una conexión nueva. El POST tampoco permite reconstruir su cuerpo.
-	transport := &http.Transport{
-		DialContext:            (&net.Dialer{Timeout: errorTimeout}).DialContext,
-		DisableKeepAlives:      true,
-		DisableCompression:     true,
-		MaxResponseHeaderBytes: 16 << 10,
-	}
-	return &runtimeAPI{base: base + runtimePath, client: &http.Client{
-		Transport:     transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}, nil
+	return &runtimeAPI{api}, nil
 }
 
 func run(authority string, prepare prepareResponse) (status int) {
@@ -112,7 +94,7 @@ func run(authority string, prepare prepareResponse) (status int) {
 func (api *runtimeAPI) invoke(prepare prepareResponse) error {
 	poll, stopPoll := context.WithCancel(context.Background())
 	defer stopPoll()
-	resp, err := api.exchange(poll, http.MethodGet, "/invocation/next", nil)
+	resp, runtimeInvocation, err := api.Next(poll)
 	if err != nil {
 		return err
 	}
@@ -121,8 +103,8 @@ func (api *runtimeAPI) invoke(prepare prepareResponse) error {
 		return errRuntime
 	}
 
-	id := resp.Header.Get(requestIDHeader)
-	if len(resp.Header.Values(requestIDHeader)) != 1 || !validRequestID.MatchString(id) {
+	id := runtimeInvocation.ID()
+	if id == "" {
 		return errRuntime
 	}
 	path := "/invocation/" + id
@@ -139,7 +121,7 @@ func (api *runtimeAPI) invoke(prepare prepareResponse) error {
 		return errRuntime
 	}
 	stopRead := context.AfterFunc(ctx, stopPoll)
-	event, err := readBounded(resp.Body, maxPayload)
+	event, err := ackruntime.ReadBounded(resp.Body, maxPayload)
 	stopRead()
 	_ = resp.Body.Close()
 	if err != nil || ctx.Err() != nil {
@@ -153,21 +135,37 @@ func (api *runtimeAPI) invoke(prepare prepareResponse) error {
 		return errRuntime
 	}
 	defer func() { _ = os.Unsetenv(traceEnv) }()
-	result, err := callPrepare(ctx, prepare, invocation{id: id, trace: trace, event: event})
-	if err != nil || result.finalize == nil || !validEnvelope(result.envelope) {
+	result, err := callPrepare(ctx, prepare, invocation{id: id, trace: trace, event: event, runtime: runtimeInvocation})
+	if errors.Is(err, errAckOutputOccupied) {
+		return errRuntime
+	}
+	if err != nil || result.authorize == nil || !validEnvelope(result.envelope) {
 		api.report(ctx, path+"/error", invocationError)
 		return errRuntime
 	}
 	if ctx.Err() != nil {
 		return errRuntime
 	}
-
-	envelope := bytes.Clone(result.envelope)
-	proof := acceptance{requestID: id, envelopeHash: sha256.Sum256(envelope)}
-	if err := api.post(ctx, path+"/response", envelope); err != nil || ctx.Err() != nil {
+	authorized, err := result.authorize(ctx, runtimeInvocation, sha256.Sum256(result.envelope))
+	if err != nil || authorized.Finalize == nil || ctx.Err() != nil {
 		return errRuntime
 	}
-	if err := result.finalize(ctx, proof); err != nil || ctx.Err() != nil {
+	envelope := bytes.Clone(authorized.Envelope)
+	if !validEnvelope(envelope) {
+		return errRuntime
+	}
+	proof, err := api.Respond(ctx, authorized.Output, runtimeInvocation, envelope)
+	if authorized.Output.Rejection(err) != nil && authorized.Substitute != nil && ctx.Err() == nil {
+		authorized, err = authorized.Substitute(ctx, err)
+		if err != nil || authorized.Finalize == nil || !validEnvelope(authorized.Envelope) {
+			return errRuntime
+		}
+		proof, err = api.Respond(ctx, authorized.Output, runtimeInvocation, authorized.Envelope)
+	}
+	if err != nil || ctx.Err() != nil {
+		return errRuntime
+	}
+	if err := authorized.Finalize(ctx, proof); err != nil || ctx.Err() != nil {
 		return errRuntime
 	}
 	return nil
@@ -206,45 +204,6 @@ func (api *runtimeAPI) report(ctx context.Context, path, payload string) {
 	ctx, cancel := context.WithTimeout(ctx, errorTimeout)
 	defer cancel()
 	if ctx.Err() == nil {
-		_ = api.post(ctx, path, []byte(payload))
+		api.Report(ctx, path, payload)
 	}
-}
-
-func (api *runtimeAPI) post(ctx context.Context, path string, payload []byte) error {
-	resp, err := api.exchange(ctx, http.MethodPost, path, payload)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	// Un cierre sin framing no permite distinguir un cuerpo íntegro de una desconexión.
-	if resp.StatusCode != http.StatusAccepted ||
-		(resp.ContentLength < 0 && len(resp.TransferEncoding) == 0) {
-		return errRuntime
-	}
-	_, err = readBounded(resp.Body, maxConfirmation)
-	return err
-}
-
-func (api *runtimeAPI) exchange(ctx context.Context, method, path string, payload []byte) (*http.Response, error) {
-	var body io.Reader
-	if payload != nil {
-		body = io.NopCloser(bytes.NewReader(payload))
-	}
-	req, err := http.NewRequestWithContext(ctx, method, api.base+path, body)
-	if err != nil {
-		return nil, errRuntime
-	}
-	if payload != nil {
-		req.ContentLength = int64(len(payload))
-		req.Header.Set("Content-Type", "application/json")
-	}
-	return api.client.Do(req)
-}
-
-func readBounded(body io.Reader, limit int64) ([]byte, error) {
-	payload, err := io.ReadAll(io.LimitReader(body, limit+1))
-	if err != nil || int64(len(payload)) > limit {
-		return nil, errRuntime
-	}
-	return payload, nil
 }

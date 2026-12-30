@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"ind-hub-api-gox-sls-pri-gh/services/api-privacy/internal/ackruntime"
 	"io"
 	"net"
 	"net/http"
@@ -80,23 +81,39 @@ func TestBootstrapChild(t *testing.T) {
 		if mode == "invalid-envelope" {
 			return preparedResponse{envelope: []byte(`{"body":"invalid"}`)}, nil
 		}
+		if mode == "permission-uncertain" {
+			return preparedResponse{
+				envelope: []byte(testEnvelope),
+				authorize: func(context.Context, ackruntime.Invocation, [sha256.Size]byte) (authorizedResponse, error) {
+					return authorizedResponse{}, errors.New("synthetic-private-error")
+				},
+			}, nil
+		}
 		if _, ok := ctx.Deadline(); !ok || event.id != testID || event.trace != testTrace ||
 			os.Getenv(traceEnv) != testTrace || string(event.event) != testEvent {
 			return preparedResponse{}, errRuntime
 		}
 		if mode == "probe" {
 			status := probeAcquisition(path, os.Getenv("ACK_TEST_RECEIPT_MODE"))
-			return preparedResponse{
-				envelope: probeEnvelope(status),
-				finalize: func(context.Context, acceptance) error { return nil },
-			}, nil
+			return testAuthorizedResponse(probeEnvelope(status), func(context.Context, acceptance) error { return nil }), nil
 		}
-		prepared := preparedResponse{envelope: []byte(testEnvelope)}
 		if mode != "missing-finalizer" {
-			prepared.finalize = testFinalizer(path, mode)
+			return testAuthorizedResponse([]byte(testEnvelope), testFinalizer(path, mode)), nil
 		}
-		return prepared, nil
+		return preparedResponse{envelope: []byte(testEnvelope)}, nil
 	}))
+}
+
+func testAuthorizedResponse(envelope []byte, finalize func(context.Context, acceptance) error) preparedResponse {
+	return preparedResponse{
+		envelope: envelope,
+		authorize: func(_ context.Context, inv ackruntime.Invocation, hash [sha256.Size]byte) (authorizedResponse, error) {
+			if inv.ID() != testID || hash != sha256.Sum256(envelope) {
+				return authorizedResponse{}, errRuntime
+			}
+			return authorizedResponse{Envelope: envelope, Output: inv.Output(hash, nil), Finalize: finalize}, nil
+		},
+	}
 }
 
 func testFinalizer(path, mode string) func(context.Context, acceptance) error {
@@ -109,16 +126,16 @@ func testFinalizer(path, mode string) func(context.Context, acceptance) error {
 		if mode == "cas-deadline" {
 			<-ctx.Done()
 		}
-		// Inyecta una sola discrepancia en la identidad que recibe el CAS.
+		want := expectedReceipt()
+		id, hash := want.RequestID, want.Hash
 		switch mode {
 		case "wrong-request-id":
-			proof.requestID = "synthetic-02"
+			id = "synthetic-02"
 		case "wrong-envelope-hash":
-			proof.envelopeHash[0] ^= 1
+			hash[0] ^= 1
 		}
-		want := expectedReceipt()
 		state, err := loadControl(path)
-		if err != nil || ctx.Err() != nil || proof != (acceptance{requestID: want.RequestID, envelopeHash: want.Hash}) ||
+		if err != nil || ctx.Err() != nil || !proof.Describes(id, hash) ||
 			!state.Occupied || state.Fence != want.Fence || mode == "cas-rejected" {
 			return errRuntime
 		}
@@ -306,6 +323,7 @@ func TestRuntimeAPIProcess(t *testing.T) {
 		{"prepare-error", []string{next, failure}, false, false},
 		{"prepare-panic", []string{next, failure}, false, false},
 		{"invalid-envelope", []string{next, failure}, false, false},
+		{"permission-uncertain", []string{next}, false, false},
 		{"missing-finalizer", []string{next, failure}, false, false},
 		{"init", []string{runtimePath + "/init/error"}, false, false},
 	} {
@@ -456,7 +474,7 @@ func checkControl(t *testing.T, path string, fence int, committed bool, mode str
 
 func checkPost(t *testing.T, r *http.Request, want string) {
 	t.Helper()
-	body, err := readBounded(r.Body, maxPayload)
+	body, err := ackruntime.ReadBounded(r.Body, maxPayload)
 	if err != nil || string(body) != want || r.Method != http.MethodPost ||
 		r.ContentLength != int64(len(want)) || r.Header.Get("Content-Type") != "application/json" {
 		t.Error("POST difiere del contrato")
@@ -525,7 +543,7 @@ func serveConfirmation(t *testing.T, w http.ResponseWriter, r *http.Request, mod
 		}
 		size := 4
 		if mode == "oversized" {
-			size = maxConfirmation + 1
+			size = (4 << 10) + 1
 		}
 		if _, err := w.Write(bytes.Repeat([]byte{'x'}, size)); err != nil {
 			t.Error(err)
