@@ -33,7 +33,8 @@ type ackPostOwner struct {
 	deliveryIdentity
 	Session, Channel, Fence, Invocation privacy.Ref
 	Operation, State                    string
-	ControlNumber                       uint64 `json:",omitempty"`
+	ControlNumber                       uint64      `json:",omitempty"`
+	RuntimeInvocation                   privacy.Ref `json:",omitempty"`
 }
 
 type ackPosting struct {
@@ -212,17 +213,25 @@ func (d *DynamoDB) reserveAckPosting(ctx context.Context, reader *deliveryGuardR
 	if err != nil {
 		return err
 	}
-	owner := ackPostOwner{identity, session.ID, session.Channel, attempt.Fence, attempt.Invocation, "ACK_DELIVERY", "ACQUIRED", 0}
+	owner := ackPostOwner{deliveryIdentity: identity, Session: session.ID, Channel: session.Channel,
+		Fence: attempt.Fence, Invocation: attempt.Invocation, Operation: "ACK_DELIVERY", State: "ACQUIRED"}
 	if flow != nil {
-		owner.ControlNumber = 1
+		owner.ControlNumber = flow.number
+		owner.RuntimeInvocation = privacy.Ref(flow.invocation.ID())
 	}
 	acquired, err := json.Marshal(owner)
 	if err != nil || !validOpaqueRef(attempt.Fence) || !validOpaqueRef(attempt.Invocation) {
 		return privacy.Conflict
 	}
 	if flow != nil && !flow.acquired {
-		if !initialAckControl(control, identity) {
-			return privacy.Conflict
+		number, err := reader.nextAckControl(ctx, controlKey, control, identity)
+		if err != nil {
+			return err
+		}
+		owner.ControlNumber = number
+		acquired, err = json.Marshal(owner)
+		if err != nil {
+			return privacy.Internal
 		}
 		var auth deliveryAckAuthorization
 		if err := reader.read(ctx, key(pk, "DELIVERY_ACK_AUTH#"+string(attempt.Invocation)), &auth); err != nil {
@@ -248,13 +257,16 @@ func (d *DynamoDB) reserveAckPosting(ctx context.Context, reader *deliveryGuardR
 			auth.AuthenticatedAt.After(sample.earliest) {
 			return privacy.Conflict
 		}
+		flow.uncertain = true
 		if err := d.acquireAckControl(ctx, controlKey, control, owner, string(acquired), reader.guards,
 			minAckDeadline(deadline, integrationDeadline.Add(-budget), sample.started.Add(budget))); err != nil {
+			flow.uncertain = !errors.Is(err, errAckPostCondition) && !errors.Is(err, privacy.Conflict)
 			return err
 		}
 		// Releer desde la sesión bajo la propiedad confirmada; el control
 		// exacto vuelve a comprobarse antes de resolver cualquier resultado.
-		return d.reserveAckPost(ctx, identity.RequestID, attempt, opaqueKey, cmd, correlation, false, &ackPostFlow{acquired: true})
+		flow.acquired, flow.number = true, number
+		return d.reserveAckPost(ctx, identity.RequestID, attempt, opaqueKey, cmd, correlation, false, flow)
 	}
 	if string(acquired) != text(control, "payload") {
 		return privacy.Conflict
@@ -392,7 +404,11 @@ func (d *DynamoDB) reserveAckPosting(ctx context.Context, reader *deliveryGuardR
 	}})
 
 	// Una invocación liquidada tampoco puede volver a reservar.
-	reservationKey := key(pk, "DELIVERY_ACK_POST#"+string(attempt.Invocation))
+	reservationID := attempt.Invocation
+	if flow != nil {
+		reservationID = owner.RuntimeInvocation
+	}
+	reservationKey := key(pk, "DELIVERY_ACK_POST#"+string(reservationID))
 	reservation, err := d.ackPayloadAction(maps.Clone(reservationKey), posting)
 	if err != nil {
 		return err
@@ -432,9 +448,10 @@ func (d *DynamoDB) reserveAckPosting(ctx context.Context, reader *deliveryGuardR
 	// las lecturas ya validadas. El deadline solo limita al cliente: un CAS
 	// enviado puede escribir tarde. Ante duda dejamos POSTING ocupado y
 	// jamás adoptamos esa reserva en otra invocación.
+	lastSample := sendTime
 	checkConfirmation := func() error {
 		confirmed, err := d.sampleTransitionTime(ctx)
-		if err != nil || confirmed.earliest.Before(sendTime.earliest) {
+		if err != nil || confirmed.earliest.Before(lastSample.earliest) || confirmed.latest.Before(lastSample.latest) {
 			return privacy.Unavailable
 		}
 		if _, err := ackPostDeadline(confirmed, session.ExpiresAt, until, budget); err != nil {
@@ -443,6 +460,7 @@ func (d *DynamoDB) reserveAckPosting(ctx context.Context, reader *deliveryGuardR
 		if commitCtx.Err() != nil || !time.Now().Before(deadline) {
 			return privacy.Unavailable
 		}
+		lastSample = confirmed
 		return nil
 	}
 	if flow == nil {
@@ -465,7 +483,7 @@ func (d *DynamoDB) reserveAckPosting(ctx context.Context, reader *deliveryGuardR
 		return nil
 	}
 	if flow != nil {
-		return d.verifyAckPrepared(commitCtx, pk, attempt, opaqueKey, cmd, correlation, result, baseGuards, controlKey, reservationKey, string(raw), budget, checkConfirmation)
+		return d.verifyAckPrepared(commitCtx, pk, attempt, opaqueKey, cmd, correlation, result, baseGuards, controlKey, reservationKey, string(raw), budget, checkConfirmation, &lastSample, flow, ackAuthorityKey(pk, identity, delivery), delivery, from, until)
 	}
 	if err := d.confirmAckPosting(commitCtx, controlKey, reservationKey, string(raw)); err != nil {
 		return err

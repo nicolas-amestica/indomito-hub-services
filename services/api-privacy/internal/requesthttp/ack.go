@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"time"
 
@@ -142,7 +143,7 @@ func decodeAckCommand(body io.Reader) (AckCommand, error) {
 type ackIngressContextKey struct{}
 
 // AckIngress identifica una petición autenticada y autorizada por el ingreso privado.
-// La invocación proviene del runtime y la generación del vínculo resuelto por el servidor.
+// Invocation identifica la atestación persistida.
 type AckIngress struct {
 	Session, Actor, Channel, Invocation privacy.Ref
 	Generation                          uint64
@@ -174,11 +175,28 @@ func EncodeAckCreated(acknowledgedAt time.Time, correlation privacy.Correlation)
 	if err != nil {
 		return nil, err
 	}
+	return encodeAckEnvelope(http.StatusCreated, map[string]string{
+		"Cache-Control": "no-store", "Content-Type": "application/json", "X-Correlation-Id": string(correlation.ID()),
+	}, string(body))
+}
+
+func encodeAckEnvelope(status int, headers map[string]string, body string) ([]byte, error) {
 	return json.Marshal(struct {
 		StatusCode int               `json:"statusCode"`
 		Headers    map[string]string `json:"headers"`
 		Body       string            `json:"body"`
-	}{http.StatusCreated, map[string]string{
-		"Cache-Control": "no-store", "Content-Type": "application/json", "X-Correlation-Id": string(correlation.ID()),
-	}, string(body)})
+	}{status, headers, body})
+}
+
+// EncodeAckError produces the canonical HTTP API v2 error envelope.
+func EncodeAckError(correlation privacy.Correlation, code privacy.Code) ([]byte, error) {
+	w := httptest.NewRecorder()
+	if err := privacy.WriteError(w, correlation, code, 0); err != nil {
+		return nil, err
+	}
+	headers := make(map[string]string, len(w.Header()))
+	for name := range w.Header() {
+		headers[name] = w.Header().Get(name)
+	}
+	return encodeAckEnvelope(w.Code, headers, w.Body.String())
 }

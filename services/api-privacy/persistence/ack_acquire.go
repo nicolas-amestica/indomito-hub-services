@@ -12,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/oklog/ulid/v2"
 	"ind-hub-api-gox-sls-pri-gh/libs/privacy"
+	"ind-hub-api-gox-sls-pri-gh/services/api-privacy/internal/ackruntime"
 	"ind-hub-api-gox-sls-pri-gh/services/api-privacy/internal/requesthttp"
 )
 
@@ -23,29 +24,38 @@ type ackInitialControl struct {
 }
 
 type ackPostFlow struct {
-	acquired bool
-	check    func([]types.TransactWriteItem, transitionTimeSample, time.Time, time.Time) error
+	acquired   bool
+	number     uint64
+	invocation ackruntime.Invocation
+	uncertain  bool
+	prepared   *AckPostCapability
+	check      func([]types.TransactWriteItem, transitionTimeSample, time.Time, time.Time) error
 }
 
 // PrepareAckPost adquiere el control inicial y confirma la preparación interna del acuse.
-func (d *DynamoDB) PrepareAckPost(ctx context.Context, request privacy.Ref, ingress requesthttp.AckIngress,
-	opaqueKey string, cmd requesthttp.AckCommand, correlation privacy.Correlation) error {
-	if !validOpaqueRef(ingress.Invocation) {
-		return privacy.Unauthorized
+func (d *DynamoDB) PrepareAckPost(ctx context.Context, request privacy.Ref, inv ackruntime.Invocation, ingress requesthttp.AckIngress,
+	opaqueKey string, cmd requesthttp.AckCommand, correlation privacy.Correlation) (*AckPostCapability, error) {
+	if !validOpaqueRef(ingress.Invocation) ||
+		inv.ID() == "" {
+		return nil, privacy.Unauthorized
 	}
 	id, err := ulid.New(0, rand.Reader)
 	if err != nil || id == (ulid.ULID{}) {
-		return privacy.Unavailable
+		return nil, privacy.Unavailable
 	}
 	attempt := requesthttp.AckAttempt{
 		Session: ingress.Session, Actor: ingress.Actor, Channel: ingress.Channel,
 		Fence: privacy.Ref(id.String()), Invocation: ingress.Invocation, Generation: ingress.Generation,
 	}
-	err = d.reserveAckPost(ctx, request, attempt, opaqueKey, cmd, correlation, false, &ackPostFlow{})
+	flow := &ackPostFlow{invocation: inv}
+	err = d.reserveAckPost(ctx, request, attempt, opaqueKey, cmd, correlation, false, flow)
 	if errors.Is(err, errAckPostCondition) {
-		return d.reserveAckPost(ctx, request, attempt, opaqueKey, cmd, correlation, true, nil)
+		err = d.reserveAckPost(ctx, request, attempt, opaqueKey, cmd, correlation, true, nil)
 	}
-	return err
+	if err != nil && flow.uncertain {
+		err = errors.Join(ErrAckPostOccupied, err)
+	}
+	return flow.prepared, err
 }
 
 func initialAckControl(row item, identity deliveryIdentity) bool {
@@ -74,7 +84,7 @@ func (d *DynamoDB) acquireAckControl(ctx context.Context, controlKey, control it
 	actions = append(actions, guards...)
 	guard := d.transitionGuard(controlKey, "payload", control["payload"]).ConditionCheck
 	guard.ExpressionAttributeValues[":acquired"] = stringValue(acquired)
-	receiptKey := key(text(controlKey, "PK"), "DELIVERY_ACK_ACQUIRE#"+string(owner.Invocation))
+	receiptKey := key(text(controlKey, "PK"), "DELIVERY_ACK_ACQUIRE#"+string(owner.RuntimeInvocation))
 	receipt := key(text(receiptKey, "PK"), text(receiptKey, "SK"))
 	receipt["payload"] = stringValue(acquired)
 	actions = append(actions, types.TransactWriteItem{Update: &types.Update{
@@ -107,7 +117,7 @@ func (d *DynamoDB) acquireAckControl(ctx context.Context, controlKey, control it
 
 func (d *DynamoDB) verifyAckPrepared(ctx context.Context, pk string, attempt requesthttp.AckAttempt,
 	opaqueKey string, cmd requesthttp.AckCommand, correlation privacy.Correlation,
-	result ackPostResult, guards []types.TransactWriteItem, controlKey, reservationKey item, raw string, budget time.Duration, checkTime func() error) error {
+	result ackPostResult, guards []types.TransactWriteItem, controlKey, reservationKey item, raw string, budget time.Duration, checkTime func() error, lastSample *transitionTimeSample, flow *ackPostFlow, authKey item, delivery privateDelivery, authorityFrom, authorityUntil time.Time) error {
 	proof, err := d.readAckProof(ctx, controlKey, reservationKey)
 	var posting ackPosting
 	if err != nil || !decodeDeliveryPayload(proof, maxDeliveryPayload, &posting) {
@@ -127,7 +137,7 @@ func (d *DynamoDB) verifyAckPrepared(ctx context.Context, pk string, attempt req
 	if err != nil || ackPostHash(envelope) != posting.ResponseHash || proof != raw {
 		return privacy.Unavailable
 	}
-	return d.reserveAckPost(ctx, result.RequestID, attempt, opaqueKey, cmd, correlation, false, &ackPostFlow{
+	err = d.reserveAckPost(ctx, result.RequestID, attempt, opaqueKey, cmd, correlation, false, &ackPostFlow{
 		check: func(current []types.TransactWriteItem, sample transitionTimeSample, sessionExpiry, authorityExpiry time.Time) error {
 			if !reflect.DeepEqual(guards, current) {
 				return privacy.Conflict
@@ -161,4 +171,14 @@ func (d *DynamoDB) verifyAckPrepared(ctx context.Context, pk string, attempt req
 			return checkTime()
 		},
 	})
+	if err == nil || errors.Is(err, errAckPostCondition) || errors.Is(err, privacy.Conflict) ||
+		errors.Is(err, privacy.TokenExpired) || errors.Is(err, privacy.Unauthorized) ||
+		errors.Is(err, privacy.Forbidden) || errors.Is(err, privacy.NotFound) {
+		flow.prepared = &AckPostCapability{state: &ackSend{
+			store: d, invocation: flow.invocation, posting: posting, raw: raw, envelope: envelope, correlation: correlation,
+			control: controlKey, reservation: reservationKey, guards: guards, resultGuard: d.transitionGuard(resultKey, "payload", row["payload"]),
+			authority: authKey, delivery: delivery, budget: budget, lastSample: *lastSample, authorityFrom: authorityFrom, authorityUntil: authorityUntil, preparedDenial: err != nil,
+		}}
+	}
+	return err
 }

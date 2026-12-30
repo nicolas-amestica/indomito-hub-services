@@ -3,6 +3,7 @@ package persistence
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"slices"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"ind-hub-api-gox-sls-pri-gh/libs/privacy"
 	"ind-hub-api-gox-sls-pri-gh/services/api-privacy/domain"
+	"ind-hub-api-gox-sls-pri-gh/services/api-privacy/internal/ackruntime"
 )
 
 // Delivery records are private canonical JSON payloads written by trusted
@@ -275,12 +277,68 @@ func (r *deliveryGuardReader) authority(ctx context.Context, pk string, delivery
 	return record.ValidFrom, record.ExpiresAt, nil
 }
 
+// settledAckOutput fences the currently available generation and its durable release.
+func (r *deliveryGuardReader) settledAckOutput(ctx context.Context, pk string, identity deliveryIdentity, delivery privateDelivery) error {
+	authorityIndex := len(r.guards) - 1
+	var release ackReleasedControl
+	if err := r.read(ctx, ackPostControlKey(pk, identity), &release); err != nil {
+		return privacy.Conflict
+	}
+	if release.deliveryIdentity != identity || release.State != "AVAILABLE" || release.ControlNumber == 0 ||
+		!ackruntime.ValidInvocationID(string(release.Invocation)) {
+		return privacy.Conflict
+	}
+	var receipt ackAccepted
+	if err := r.read(ctx, key(pk, "DELIVERY_ACK_ACCEPT#"+string(release.Invocation)), &receipt); err != nil {
+		return privacy.Conflict
+	}
+	decision := receipt.Decision
+	posting := decision.Posting
+	if receipt.Release != release || posting.deliveryIdentity != identity ||
+		posting.RuntimeInvocation != release.Invocation || posting.ControlNumber != release.ControlNumber ||
+		posting.Channel != delivery.Channel || posting.Operation != "ACK_DELIVERY" || posting.State != "POSTING" ||
+		!validOpaqueRef(posting.Fence) || !validOpaqueRef(posting.Reservation) ||
+		!validAckOutputHash(posting.ResponseHash) || !validAckOutputHash(decision.ResponseHash) {
+		return privacy.Conflict
+	}
+	switch decision.Class {
+	case "SUCCESS":
+		if !decision.Permit || receipt.TechnicalOnly || decision.Cause != "" || decision.ResponseHash != posting.ResponseHash {
+			return privacy.Conflict
+		}
+	case "ERROR":
+		if !receipt.TechnicalOnly || decision.Cause == "" || decision.ResponseHash == posting.ResponseHash {
+			return privacy.Conflict
+		}
+	default:
+		return privacy.Conflict
+	}
+
+	// Revocation can update the header without changing the authority payload.
+	authority := r.guards[authorityIndex].ConditionCheck
+	row, err := r.store.get(ctx, authority.Key)
+	if err != nil || text(row, "payload") != text(authority.ExpressionAttributeValues, ":read") ||
+		row["ackRevocation"] != nil || row["ackSendSlot"] != nil {
+		return privacy.Conflict
+	}
+	r.guards[authorityIndex] = r.store.ackHeaderGuard(authority.Key, row)
+	return nil
+}
+
+func validAckOutputHash(value string) bool {
+	if len(value) != sha256.Size*2 {
+		return false
+	}
+	_, err := hex.DecodeString(value)
+	return err == nil
+}
+
 // closeDeliveryConditions checks private evidence and returns the exact row
 // predicates for a future terminal CAS. The caller must also fence the case
 // (including the decision binding), operator, coverage and output controls. The
 // returned time window must be checked at the commit authorization boundary
 // using a fresh trusted sample. These reads alone cannot authorize a write.
-// At most 65 service rows plus twelve other delivery rows are guarded. Only the
+// The attachment branch guards at most 65 service rows plus twelve other rows. Only the
 // manifest and certification may reach 96 KiB. The other rows are capped at
 // 12 KiB, leaving room for coverage and terminal actions within DynamoDB's
 // 100-action and 4 MiB limits. Object bytes never enter this transaction.
@@ -377,6 +435,11 @@ func (d *DynamoDB) closeDeliveryConditions(ctx context.Context, pk string, curre
 	sources.guards = append(sources.guards, reader.guards[len(reader.guards)-1])
 	if decision.Evidence.Source != sources.decisionSource() {
 		return eligibleDelivery{}, privacy.Conflict
+	}
+	if delivery.Mode == "NONE" {
+		if err := reader.settledAckOutput(ctx, pk, identity, delivery); err != nil {
+			return eligibleDelivery{}, err
+		}
 	}
 	proof, err := reader.confirmation(ctx, pk, "DECISION", decision, current.UpdatedAt, from, until)
 	if err != nil {
