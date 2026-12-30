@@ -35,6 +35,8 @@ type ackSend struct {
 	control, reservation, authority item
 	guards                          []types.TransactWriteItem
 	resultGuard                     types.TransactWriteItem
+	grantGuard                      *types.ConditionCheck
+	grantUntil                      time.Time
 	delivery                        privateDelivery
 	budget                          time.Duration
 	authorityFrom, authorityUntil   time.Time
@@ -175,7 +177,7 @@ func (s *ackSend) transportDeadline(ctx context.Context) (time.Time, error) {
 
 func (s *ackSend) authorize(ctx context.Context) ([]byte, ackSendDecision, string, error) {
 	sessionKey := key("DELIVERY_SESSION", string(s.posting.Session))
-	var sessionGuard, authorityGuard *types.ConditionCheck
+	var sessionGuard, authorityGuard, grantGuard *types.ConditionCheck
 	for _, action := range s.guards {
 		check := action.ConditionCheck
 		switch {
@@ -183,9 +185,12 @@ func (s *ackSend) authorize(ctx context.Context) ([]byte, ackSendDecision, strin
 			sessionGuard = check
 		case sameAckKey(check.Key, s.authority):
 			authorityGuard = check
+		case s.grantGuard != nil && sameAckKey(check.Key, s.grantGuard.Key):
+			grantGuard = check
 		}
 	}
-	if sessionGuard == nil || authorityGuard == nil {
+	if sessionGuard == nil || authorityGuard == nil || (s.grantGuard != nil &&
+		(grantGuard == nil || ackGrantSnapshot(grantGuard) != ackGrantSnapshot(s.grantGuard))) {
 		return nil, ackSendDecision{}, "", privacy.Unavailable
 	}
 	var session ackPostSession
@@ -200,7 +205,7 @@ func (s *ackSend) authorize(ctx context.Context) ([]byte, ackSendDecision, strin
 		actions := make([]types.TransactWriteItem, 0, len(s.guards)+4)
 		for _, action := range s.guards {
 			check := action.ConditionCheck
-			if check == sessionGuard || check == authorityGuard {
+			if check == sessionGuard || check == authorityGuard || check == grantGuard {
 				action = types.TransactWriteItem{Update: &types.Update{
 					TableName: check.TableName, Key: check.Key, ExpressionAttributeNames: check.ExpressionAttributeNames,
 					ConditionExpression:       aws.String("#field = :read AND attribute_not_exists(ackSendSlot) AND attribute_not_exists(ackRevocation)"),
@@ -224,7 +229,11 @@ func (s *ackSend) authorize(ctx context.Context) ([]byte, ackSendDecision, strin
 			case !errors.Is(err, errAckWriteConflict):
 				return nil, ackSendDecision{}, "", err
 			}
-			unchanged, err := s.permitHeadersUnchanged(ctx, sessionGuard, authorityGuard)
+			headers := []*types.ConditionCheck{sessionGuard, authorityGuard}
+			if s.grantGuard != nil {
+				headers = append(headers, s.grantGuard)
+			}
+			unchanged, err := s.permitHeadersUnchanged(ctx, headers...)
 			if err != nil {
 				return nil, ackSendDecision{}, "", err
 			}
@@ -281,9 +290,20 @@ func (s *ackSend) vigencyDeadline(ctx context.Context) (time.Time, error) {
 	if err != nil {
 		return time.Time{}, err
 	}
+	if s.grantGuard != nil {
+		if _, err := sample.validUntil(s.grantUntil, privacy.Unauthorized); err != nil {
+			return time.Time{}, err
+		}
+	}
 	integration, ok := ctx.Deadline()
 	if !ok || !time.Now().Before(integration.Add(-s.budget)) {
 		return time.Time{}, privacy.Conflict
+	}
+	if s.grantGuard != nil {
+		deadline, err = ackGrantDeadline(sample, deadline, s.grantUntil, s.budget)
+		if err != nil {
+			return time.Time{}, err
+		}
 	}
 	return minAckDeadline(deadline, integration.Add(-s.budget)), nil
 }
@@ -312,6 +332,15 @@ func (s *ackSend) resolveDenial(ctx context.Context, sessionKey item) ([]byte, a
 
 func (s *ackSend) denied(ctx context.Context, sessionKey item) ([]byte, ackSendDecision, string, error) {
 	d := s.store
+	if s.grantGuard != nil {
+		unchanged, err := s.permitHeadersUnchanged(ctx, s.grantGuard)
+		if err != nil {
+			return nil, ackSendDecision{}, "", err
+		}
+		if !unchanged {
+			return s.substitute(ctx, privacy.Unauthorized, s.raw, false, nil)
+		}
+	}
 	row, err := d.get(ctx, sessionKey)
 	if err != nil {
 		return nil, ackSendDecision{}, "", privacy.Unavailable
@@ -330,7 +359,9 @@ func (s *ackSend) denied(ctx context.Context, sessionKey item) ([]byte, ackSendD
 	case authErr != nil:
 		cause = ackCode(authErr)
 	default:
-		if _, err := ackPostDeadline(sample, session.ExpiresAt, until, s.budget); err != nil {
+		if deadline, err := ackPostDeadline(sample, session.ExpiresAt, until, s.budget); err != nil {
+			cause = ackCode(err)
+		} else if _, err := ackGrantDeadline(sample, deadline, s.grantUntil, s.budget); err != nil {
 			cause = ackCode(err)
 		} else if s.clockRegressed(sample) {
 			cause = privacy.Unavailable
@@ -451,11 +482,20 @@ func (d *DynamoDB) ackSnapshotGuard(primary item, value types.AttributeValue) ty
 	}}
 }
 
-func (s *ackSend) slotChecks(raw string) []types.TransactWriteItem {
-	return []types.TransactWriteItem{
-		s.store.transitionGuard(key("DELIVERY_SESSION", string(s.posting.Session)), "ackSendSlot", stringValue(raw)),
-		s.store.transitionGuard(s.authority, "ackSendSlot", stringValue(raw)),
+func (s *ackSend) sendHeaders() []item {
+	headers := []item{key("DELIVERY_SESSION", string(s.posting.Session)), s.authority}
+	if s.grantGuard != nil {
+		headers = append(headers, s.grantGuard.Key)
 	}
+	return headers
+}
+
+func (s *ackSend) slotChecks(raw string) []types.TransactWriteItem {
+	var checks []types.TransactWriteItem
+	for _, primary := range s.sendHeaders() {
+		checks = append(checks, s.store.transitionGuard(primary, "ackSendSlot", stringValue(raw)))
+	}
+	return checks
 }
 
 func (s *ackSend) substitute(ctx context.Context, cause privacy.Code, previous string, permit bool, guards []types.TransactWriteItem) ([]byte, ackSendDecision, string, error) {
@@ -502,16 +542,20 @@ func (s *ackSend) commitDecisionWithProof(writeCtx, proofCtx context.Context, ph
 	if !ok {
 		return privacy.Unavailable
 	}
-	keys := []item{s.control, proof, key("DELIVERY_SESSION", string(s.posting.Session)), s.authority}
+	keys := append([]item{s.control, proof}, s.sendHeaders()...)
 	reads := make([]types.TransactGetItem, 0, len(keys))
 	for _, primary := range keys {
 		reads = append(reads, types.TransactGetItem{Get: &types.Get{TableName: d.table, Key: primary}})
 	}
 	out, err := client.TransactGetItems(proofCtx, &dynamodb.TransactGetItemsInput{TransactItems: reads})
 	if err != nil || out == nil || len(out.Responses) != len(keys) ||
-		text(out.Responses[0].Item, "payload") != raw || text(out.Responses[1].Item, "payload") != raw ||
-		text(out.Responses[2].Item, "ackSendSlot") != raw || text(out.Responses[3].Item, "ackSendSlot") != raw {
+		text(out.Responses[0].Item, "payload") != raw || text(out.Responses[1].Item, "payload") != raw {
 		return privacy.Unavailable
+	}
+	for _, response := range out.Responses[2:] {
+		if text(response.Item, "ackSendSlot") != raw {
+			return privacy.Unavailable
+		}
 	}
 	return nil
 }
@@ -566,7 +610,7 @@ func (s *ackSend) finalize(ctx context.Context, decision ackSendDecision, raw st
 	}
 	technicalOnly := decision.Class == "ERROR" || release.State == "RETIRED"
 	actions := []types.TransactWriteItem{d.ackSnapshotGuard(activeKey, activeRow["payload"])}
-	for _, primary := range []item{key("DELIVERY_SESSION", string(s.posting.Session)), s.authority} {
+	for _, primary := range s.sendHeaders() {
 		header, err := d.get(ctx, primary)
 		if err != nil {
 			return privacy.Unavailable

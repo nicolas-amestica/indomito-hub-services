@@ -90,6 +90,21 @@ func TestDynamoDBLocalAckPostHTTP(t *testing.T) {
 	for _, name := range []string{
 		"ordinary", "neutral",
 		"ordinary/prepared/runtime-success", "neutral/prepared/runtime-success",
+		"ordinary/prepared/runtime-gateway-success", "neutral/prepared/runtime-gateway-success",
+		"ordinary/prepared/runtime-gateway-wrong-resource", "neutral/prepared/runtime-gateway-wrong-session",
+		"ordinary/prepared/runtime-gateway-revoked-before-permit", "ordinary/prepared/runtime-gateway-revoke-last-window",
+		"ordinary/prepared/runtime-gateway-disconnect",
+		"ordinary/prepared/runtime-gateway-expiry-resolution", "neutral/prepared/runtime-gateway-expiry-resolution",
+		"ordinary/prepared/runtime-gateway-expiry-acquire", "neutral/prepared/runtime-gateway-expiry-acquire",
+		"ordinary/prepared/runtime-gateway-expiry-commit", "neutral/prepared/runtime-gateway-expiry-commit",
+		"ordinary/prepared/runtime-gateway-authority-expiry-resolution", "neutral/prepared/runtime-gateway-authority-expiry-resolution",
+		"ordinary/prepared/runtime-gateway-authority-expiry-reserve", "neutral/prepared/runtime-gateway-authority-expiry-reserve",
+		"ordinary/prepared/runtime-gateway-authority-expiry-acquire", "neutral/prepared/runtime-gateway-authority-expiry-acquire",
+		"ordinary/prepared/runtime-gateway-authority-expiry-reread", "neutral/prepared/runtime-gateway-authority-expiry-reread",
+		"ordinary/prepared/runtime-gateway-authority-expiry-commit", "neutral/prepared/runtime-gateway-authority-expiry-commit",
+		"ordinary/prepared/runtime-gateway-authority-expiry-after-permit", "neutral/prepared/runtime-gateway-authority-expiry-after-permit",
+		"ordinary/prepared/runtime-gateway-expiry-after-permit", "neutral/prepared/runtime-gateway-expiry-after-permit",
+		"ordinary/prepared/runtime-gateway-stale-generation",
 		"ordinary/prepared/runtime-cas-lost", "neutral/prepared/runtime-cas-lost",
 		"ordinary/prepared/runtime-cas-error", "neutral/prepared/runtime-cas-error",
 		"ordinary/prepared/runtime-cas-absent", "neutral/prepared/runtime-cas-inconsistent",
@@ -217,6 +232,9 @@ func TestDynamoDBLocalAckPostHTTP(t *testing.T) {
 				return err
 			}
 			const firstKey = "opaque-ack-key-001"
+			if strings.HasPrefix(expirySource, "runtime-gateway-") {
+				auth.InvocationID = AckInvocationRef(ackTestRuntimeID)
+			}
 			a, session := acquire(t, auth.InvocationID)
 			expect := func(t *testing.T, a requesthttp.AckAttempt, k string, v uint64, want error) {
 				t.Helper()
@@ -1112,6 +1130,8 @@ func testPreparedAckHTTP(t *testing.T, f preparedAckFixture, scenario string) {
 	}
 }
 
+const ackTestRuntimeID = "00000000-0000-4000-8000-000000000001"
+
 func testAckRuntime(t *testing.T, store *DynamoDB, fault *ackPostFaultClient, table string, fixture deliveryFixture, control item, identity deliveryIdentity,
 	attempt requesthttp.AckAttempt, now time.Time, authority item, opaqueKey, mode, binary string, put func(*testing.T, item)) {
 	t.Helper()
@@ -1126,10 +1146,119 @@ func testAckRuntime(t *testing.T, store *DynamoDB, fault *ackPostFaultClient, ta
 			t.Errorf("elegibilidad de CLOSE: esperado %v, obtenido %v", want, err)
 		}
 	}
-	const runtimeID = "00000000-0000-4000-8000-000000000001"
+	const runtimeID = ackTestRuntimeID
 	acceptKey := key(pk, "DELIVERY_ACK_ACCEPT#"+runtimeID)
 	resultKey := key(pk, "DELIVERY_ACK_RESULT#"+ackPostGeneration(identity))
+	requestContext := map[string]any{"routeKey": AckRoute, "http": map[string]string{"method": "POST"}}
+	var grantRef privacy.Ref
+	resource := identity.RequestID
+	simultaneousExpiry := strings.HasPrefix(mode, "gateway-authority-expiry-")
+	shortExpiry := now.Add(time.Minute)
+	if simultaneousExpiry {
+		payload := text(authority, "payload")
+		original := strconv.Quote(fixture.now.Add(time.Hour).Format(time.RFC3339Nano))
+		if strings.Count(payload, original) != 1 {
+			t.Fatal("falta el vencimiento exacto de la autoridad en el fixture")
+		}
+		authority = maps.Clone(authority)
+		// Conservar el orden canónico exigido por el lector de autoridad neutra.
+		authority["payload"] = stringValue(strings.Replace(payload, original, strconv.Quote(shortExpiry.Format(time.RFC3339Nano)), 1))
+		put(t, authority)
+	}
+	verifyExpiryLink := func() error {
+		reader := deliveryGuardReader{store: store}
+		var session ackPostSession
+		if err := reader.read(ctx, key("DELIVERY_SESSION", string(attempt.Session)), &session); err != nil {
+			return err
+		}
+		grant, err := readAckGrant(ctx, &reader, grantRef, identity.RequestID, runtimeID)
+		if err != nil || grant.Generation != identity.Generation || grant.Session != session.ID ||
+			grant.SessionVersion != session.Version || !grant.ExpiresAt.Equal(shortExpiry) {
+			return errors.New("grant durable discordante con el fixture")
+		}
+		current, _, delivery, err := reader.readAckDelivery(ctx, pk, identity.RequestID, session, grant.Generation)
+		if err != nil || current != identity {
+			return errors.New("enlace de entrega discordante con el fixture")
+		}
+		from, until, err := reader.authority(ctx, pk, delivery, current)
+		if err != nil || from.After(now) || !until.Equal(shortExpiry) || !session.ExpiresAt.After(shortExpiry) {
+			return errors.New("vigencias discordantes con el fixture")
+		}
+		return nil
+	}
+	if strings.HasPrefix(mode, "gateway-") {
+		decision := VerifiedAckDecision{
+			RouteKey: AckRoute, Resource: resource, Session: attempt.Session,
+			Actor: attempt.Actor, Channel: attempt.Channel, Generation: identity.Generation,
+			ExpiresAt: now.Add(time.Hour),
+		}
+		activeKey := key(pk, "DELIVERY_ACTIVE")
+		if mode == "gateway-success" {
+			stale := decision
+			stale.Generation++
+			wrongResource := decision
+			wrongResource.Resource = privacy.NewCorrelation().ID()
+			wrongActor := decision
+			wrongActor.Actor = privacy.NewCorrelation().ID()
+			assertRejected := func(candidate VerifiedAckDecision, want error) {
+				t.Helper()
+				ref := privacy.NewCorrelation().ID()
+				if err := store.issueAckGatewayGrant(ctx, ref, candidate); !errors.Is(err, want) {
+					t.Fatalf("emisión inválida: esperado %v, obtenido %v", want, err)
+				}
+				if row, err := store.get(ctx, ackGrantKey(ref)); err != nil || len(row) != 0 {
+					t.Fatalf("la emisión rechazada dejó un permiso durable: %v", err)
+				}
+			}
+			for _, candidate := range []VerifiedAckDecision{stale, wrongResource, wrongActor} {
+				assertRejected(candidate, privacy.Unauthorized)
+			}
+			original, err := store.get(ctx, activeKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			changed := identity
+			changed.Generation++
+			fault.before = func() { put(t, deliveryRow(t, activeKey, activeDelivery{deliveryIdentity: changed, Status: "USABLE"})) }
+			assertRejected(decision, privacy.Conflict)
+			fault.before = nil
+			put(t, original)
+		}
+		if simultaneousExpiry || strings.HasPrefix(mode, "gateway-expiry-") {
+			decision.ExpiresAt = shortExpiry
+		}
+		authorizer, err := store.AuthorizeAckGateway(ctx, decision)
+		if err != nil {
+			t.Fatal(err)
+		}
+		requestContext["authorizer"] = authorizer
+		grantRef = privacy.Ref(authorizer.Lambda["privacyGrantRef"].(string))
+		if simultaneousExpiry {
+			if err := verifyExpiryLink(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		switch mode {
+		case "gateway-wrong-resource":
+			resource = privacy.NewCorrelation().ID()
+		case "gateway-stale-generation":
+			changed := identity
+			changed.Generation++
+			put(t, deliveryRow(t, activeKey, activeDelivery{deliveryIdentity: changed, Status: "USABLE"}))
+		}
+		if mode == "gateway-wrong-session" {
+			primary := key("DELIVERY_SESSION", string(attempt.Session))
+			row, err := store.get(ctx, primary)
+			var session ackPostSession
+			if err != nil || !decodeDeliveryPayload(text(row, "payload"), maxDeliveryPayload, &session) {
+				t.Fatal("sesión inválida")
+			}
+			session.Version++
+			put(t, deliveryRow(t, primary, session))
+		}
+	}
 	encodedIngress, err := json.Marshal(requesthttp.AckIngress{
+		Grant:   grantRef,
 		Session: attempt.Session, Actor: attempt.Actor, Channel: attempt.Channel, Generation: attempt.Generation,
 		Invocation: attempt.Invocation,
 	})
@@ -1165,9 +1294,9 @@ func testAckRuntime(t *testing.T, store *DynamoDB, fault *ackPostFaultClient, ta
 		}
 	}
 	event, err := json.Marshal(map[string]any{
-		"version": "2.0", "routeKey": "POST /v1/privacidad/solicitudes/{id}/entrega/acuses",
-		"requestContext": map[string]any{"http": map[string]string{"method": "POST"}},
-		"pathParameters": map[string]string{"id": string(identity.RequestID)},
+		"version": "2.0", "routeKey": AckRoute,
+		"requestContext": requestContext,
+		"pathParameters": map[string]string{"id": string(resource)},
 		"headers": map[string]string{"Idempotency-Key": opaqueKey, "Content-Type": "application/json",
 			"X-Invocation-Id": "forged-runtime-id", "X-Actor": "forged-actor"},
 		"body": fmt.Sprintf(`{"deliveryId":%q,"responseVersion":%d,"ordinals":[]}`, identity.DeliveryID, identity.ResponseVersion),
@@ -1191,10 +1320,14 @@ func testAckRuntime(t *testing.T, store *DynamoDB, fault *ackPostFaultClient, ta
 		wantStatus, wantCode = http.StatusNotFound, privacy.NotFound
 	case "expiry", "expiry-after-permit":
 		wantStatus, wantCode = http.StatusUnauthorized, privacy.TokenExpired
-	case "before-start-before-permit", "before-start-after-permit":
+	case "before-start-before-permit", "before-start-after-permit", "gateway-wrong-resource", "gateway-wrong-session", "gateway-stale-generation", "gateway-revoked-before-permit",
+		"gateway-expiry-resolution", "gateway-expiry-acquire", "gateway-expiry-commit", "gateway-expiry-after-permit":
 		wantStatus, wantCode = http.StatusUnauthorized, privacy.Unauthorized
 	case "rollback-before-permit", "rollback-after-permit":
 		wantStatus, wantCode = http.StatusServiceUnavailable, privacy.Unavailable
+	}
+	if simultaneousExpiry {
+		wantStatus, wantCode = http.StatusNotFound, privacy.NotFound
 	}
 	var concurrent ackruntime.Invocation
 	if mode == "success" {
@@ -1253,6 +1386,19 @@ func testAckRuntime(t *testing.T, store *DynamoDB, fault *ackPostFaultClient, ta
 					t.Error("revocación sin estado transaccional esperado al recibir el POST")
 				}
 			}
+			if simultaneousExpiry && strings.HasSuffix(mode, "-after-permit") || mode == "gateway-revoke-last-window" || mode == "gateway-disconnect" || mode == "gateway-expiry-after-permit" {
+				if simultaneousExpiry {
+					if err := verifyExpiryLink(); err != nil {
+						t.Error(err)
+					}
+				}
+				header, headerErr := store.get(ctx, ackGrantKey(grantRef))
+				permit, permitErr := store.get(ctx, key(pk, "DELIVERY_ACK_PERMIT#"+runtimeID))
+				if headerErr != nil || permitErr != nil || text(header, "ackSendSlot") == "" ||
+					text(header, "ackSendSlot") != text(permit, "payload") {
+					t.Error("el POST no conserva la reserva exacta del grant")
+				}
+			}
 			before, err := store.get(ctx, acceptKey)
 			if err != nil || len(before) != 0 {
 				t.Error("aceptación antes de recibir 202")
@@ -1267,10 +1413,10 @@ func testAckRuntime(t *testing.T, store *DynamoDB, fault *ackPostFaultClient, ta
 					t.Error("la invocación concurrente obtuvo el control")
 				}
 			}
-			if mode == "success" || mode == "disconnect" {
+			if mode == "success" || mode == "disconnect" || mode == "gateway-disconnect" {
 				checkClose(privacy.Conflict)
 			}
-			if mode == "disconnect" {
+			if mode == "disconnect" || mode == "gateway-disconnect" {
 				conn, _, err := http.NewResponseController(w).Hijack()
 				if err != nil {
 					t.Error(err)
@@ -1303,8 +1449,40 @@ func testAckRuntime(t *testing.T, store *DynamoDB, fault *ackPostFaultClient, ta
 	if err := cmd.Run(); !errors.As(err, &exit) || exit.ExitCode() != 1 || logs.Len() != 0 {
 		t.Fatalf("salida del bootstrap %v, bytes de log %d", err, logs.Len())
 	}
+	earlyExpiry := (simultaneousExpiry || strings.HasPrefix(mode, "gateway-expiry-")) && !strings.HasSuffix(mode, "-after-permit")
+	if earlyExpiry || mode == "gateway-wrong-resource" || mode == "gateway-wrong-session" || mode == "gateway-stale-generation" {
+		mu.Lock()
+		observed := strings.Join(calls, "\n")
+		mu.Unlock()
+		if observed != "GET "+next+"\nPOST "+response+"\nGET "+next {
+			t.Fatalf("orden inesperado del Runtime API: %q", observed)
+		}
+		for _, primary := range []item{acceptKey, resultKey,
+			key(pk, "DELIVERY_ACK_KEY#"+ackPostGeneration(identity)+"#"+ackPostHash([]byte(opaqueKey))),
+			key(pk, "DELIVERY_ACK_POST#"+runtimeID), key(pk, "DELIVERY_ACK_PERMIT#"+runtimeID)} {
+			row, err := store.get(ctx, primary)
+			if err != nil || len(row) != 0 {
+				t.Fatal("el rechazo dejó una escritura durable")
+			}
+		}
+		aggregate, err := store.get(ctx, ackAggregateKey(pk, identity.ResponseVersion))
+		if err != nil || len(aggregate) == 0 || unsigned(aggregate, "sequence") != 0 {
+			t.Fatalf("el rechazo modificó la secuencia de auditoría: %v", err)
+		}
+		acquisition, err := store.get(ctx, key(pk, "DELIVERY_ACK_ACQUIRE#"+runtimeID))
+		wantAcquired := strings.HasSuffix(mode, "-commit") || strings.HasSuffix(mode, "-reread")
+		if err != nil || (len(acquisition) != 0) != wantAcquired {
+			t.Fatalf("adquisición inesperada en %s: %v", mode, err)
+		}
+		controlRow, err := store.get(ctx, control)
+		if err != nil || wantAcquired && text(controlRow, "payload") != text(acquisition, "payload") ||
+			!wantAcquired && !initialAckControl(controlRow, identity) {
+			t.Fatalf("estado del control inesperado en %s: %v", mode, err)
+		}
+		return
+	}
 	missingPermitProof := strings.HasPrefix(mode, "permit-lost-")
-	commit := !missingPermitProof && mode != "disconnect" && mode != "truncated" && mode != "cas-error" && mode != "cas-absent"
+	commit := !missingPermitProof && mode != "disconnect" && mode != "gateway-disconnect" && mode != "truncated" && mode != "cas-error" && mode != "cas-absent"
 	continued := commit && mode != "cas-inconsistent" && mode != "cas-inaccessible"
 	mu.Lock()
 	observed := strings.Join(calls, "\n")
@@ -1356,6 +1534,22 @@ func testAckRuntime(t *testing.T, store *DynamoDB, fault *ackPostFaultClient, ta
 			t.Fatal("revocación en vuelo sin liquidar")
 		}
 	}
+	if grantRef != "" {
+		if mode == "gateway-disconnect" {
+			if err := store.RevokeAckGatewayGrant(ctx, grantRef); !errors.Is(err, privacy.Conflict) {
+				t.Fatalf("la revocación confirmó un envío incierto: %v", err)
+			}
+		} else if err := store.RevokeAckGatewayGrant(ctx, grantRef); err != nil {
+			t.Fatalf("la revocación tras liquidar el envío falló: %v", err)
+		}
+		row, err := store.get(ctx, ackGrantKey(grantRef))
+		var grant ackGatewayGrant
+		if err != nil || !decodeDeliveryPayload(text(row, "payload"), maxDeliveryPayload, &grant) ||
+			commit && (row["ackSendSlot"] != nil || grant.Status != "REVOKED") ||
+			!commit && (row["ackSendSlot"] == nil || grant.Status != "ACTIVE") {
+			t.Fatal("el grant no conserva el estado durable esperado")
+		}
+	}
 	controlRow, err := store.get(ctx, control)
 	if err != nil {
 		t.Fatal(err)
@@ -1365,7 +1559,7 @@ func testAckRuntime(t *testing.T, store *DynamoDB, fault *ackPostFaultClient, ta
 	switch mode {
 	case "success":
 		checkClose(nil)
-	case "disconnect":
+	case "disconnect", "gateway-disconnect":
 		checkClose(privacy.Conflict)
 	}
 	if released != commit {

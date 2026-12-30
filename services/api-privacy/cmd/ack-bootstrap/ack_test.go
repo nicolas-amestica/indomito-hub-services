@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -151,7 +152,32 @@ func TestDynamoAckBootstrapChild(t *testing.T) {
 	}
 	client := &ackRuntimeTestClient{Client: raw, mode: mode, now: at}
 	table := os.Getenv("IH_ACK_TEST_TABLE")
-	store, err := persistence.NewDynamoDBWithTransitionTime(client, table, func(context.Context) (time.Time, time.Time, error) {
+	var beforeTransport func(context.Context) error
+	// Resolver, reserva, adquisición, relectura bajo el control y planificación
+	// preceden la muestra del commit. El salto cae justo en el vencimiento.
+	expirySample := map[string]int{
+		"gateway-expiry-resolution":           1,
+		"gateway-authority-expiry-resolution": 1,
+		"gateway-authority-expiry-reserve":    2,
+		"gateway-authority-expiry-acquire":    3,
+		"gateway-authority-expiry-reread":     4,
+		"gateway-authority-expiry-commit":     6,
+		"gateway-expiry-acquire":              3,
+		"gateway-expiry-commit":               6,
+	}[mode]
+	var samples int
+	store, err := persistence.NewDynamoDBWithTransitionTime(client, table, func(ctx context.Context) (time.Time, time.Time, error) {
+		if beforeTransport != nil {
+			hook := beforeTransport
+			beforeTransport = nil
+			if err := hook(ctx); err != nil {
+				return time.Time{}, time.Time{}, err
+			}
+		}
+		samples++
+		if expirySample != 0 && samples == expirySample {
+			client.now = at.Add(time.Minute)
+		}
 		return client.now, client.now, nil
 	})
 	if err != nil {
@@ -181,6 +207,9 @@ func TestDynamoAckBootstrapChild(t *testing.T) {
 	prepare := newAckPreparation(store, func(context.Context, string, events.APIGatewayV2HTTPRequest) (requesthttp.AckIngress, error) {
 		return ingress, nil
 	}, 3*time.Second)
+	if strings.HasPrefix(mode, "gateway-") {
+		prepare = newPrivateAckPreparation(store, 3*time.Second)
+	}
 	status := run(os.Getenv("AWS_LAMBDA_RUNTIME_API"), func(ctx context.Context, inv invocation) (preparedResponse, error) {
 		response, err := prepare(ctx, inv)
 		if err == nil && mode == "revoked" {
@@ -196,14 +225,33 @@ func TestDynamoAckBootstrapChild(t *testing.T) {
 			}
 		}
 		if err == nil && strings.HasSuffix(mode, "-before-permit") {
-			client.now = ackTestShift(client.now, mode)
+			if mode == "gateway-revoked-before-permit" {
+				if err := store.RevokeAckGatewayGrant(ctx, ingress.Grant); err != nil {
+					return preparedResponse{}, errAckOutputOccupied
+				}
+			} else {
+				client.now = ackTestShift(client.now, mode)
+			}
 		}
-		if err == nil && strings.HasSuffix(mode, "-after-permit") {
+		if err == nil && (strings.HasSuffix(mode, "-after-permit") || mode == "gateway-revoke-last-window") {
 			authorize := response.authorize
 			response.authorize = func(ctx context.Context, inv ackruntime.Invocation, hash [sha256.Size]byte) (authorizedResponse, error) {
 				output, err := authorize(ctx, inv, hash)
 				if err == nil && output.Substitute != nil {
-					// Simulate a pause after the durable success permit has returned.
+					switch mode {
+					case "gateway-revoke-last-window":
+						// The final clock sample is after the old grant reread and before POST.
+						beforeTransport = func(ctx context.Context) error {
+							if !errors.Is(store.RevokeAckGatewayGrant(ctx, ingress.Grant), privacy.Conflict) {
+								return errAckOutputOccupied
+							}
+							return nil
+						}
+						return output, nil
+					case "gateway-expiry-after-permit", "gateway-authority-expiry-after-permit":
+						client.now = at.Add(time.Minute)
+						return output, nil
+					}
 					client.now = ackTestShift(client.now, mode)
 				}
 				return output, err
@@ -276,5 +324,27 @@ func TestAckBootstrapCanonicalErrors(t *testing.T) {
 				t.Fatal("el sobre del error difiere del contrato HTTP")
 			}
 		})
+	}
+}
+
+func TestPrivateAckPreparationRejectsUntrustedIdentity(t *testing.T) {
+	prepare := newPrivateAckPreparation(&persistence.DynamoDB{}, time.Second)
+	event := []byte(`{"version":"2.0","routeKey":"POST /v1/privacidad/solicitudes/{id}/entrega/acuses","requestContext":{"routeKey":"POST /v1/privacidad/solicitudes/{id}/entrega/acuses","http":{"method":"POST"}},"headers":{"privacyGrantRef":"synthetic","Authorization":"Bearer synthetic"},"body":"synthetic"}`)
+	result, err := prepare(context.Background(), invocation{id: "synthetic", event: event})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response events.APIGatewayV2HTTPResponse
+	var body struct {
+		Code    privacy.Code
+		TraceID privacy.Ref
+		Details map[string]any
+	}
+	if json.Unmarshal(result.envelope, &response) != nil || json.Unmarshal([]byte(response.Body), &body) != nil ||
+		response.StatusCode != http.StatusUnauthorized || body.Code != privacy.Unauthorized ||
+		response.Headers["Cache-Control"] != "no-store" || response.Headers["Content-Type"] != "application/json" ||
+		!requesthttp.ValidAckRef(body.TraceID) || response.Headers["X-Correlation-Id"] != string(body.TraceID) ||
+		body.Details == nil || len(body.Details) != 0 || strings.Contains(response.Body, "synthetic") {
+		t.Fatal("untrusted identity did not produce the canonical authorization error")
 	}
 }

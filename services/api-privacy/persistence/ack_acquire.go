@@ -24,12 +24,35 @@ type ackInitialControl struct {
 }
 
 type ackPostFlow struct {
-	acquired   bool
-	number     uint64
-	invocation ackruntime.Invocation
-	uncertain  bool
-	prepared   *AckPostCapability
-	check      func([]types.TransactWriteItem, transitionTimeSample, time.Time, time.Time) error
+	grant         privacy.Ref
+	grantSnapshot string
+	grantUntil    time.Time
+	grantGuard    *types.ConditionCheck
+	acquired      bool
+	number        uint64
+	invocation    ackruntime.Invocation
+	uncertain     bool
+	prepared      *AckPostCapability
+	check         func([]types.TransactWriteItem, transitionTimeSample, time.Time, time.Time) error
+}
+
+func (flow *ackPostFlow) deadline(sample transitionTimeSample, sessionExpiry, authorityExpiry time.Time, budget time.Duration) (time.Time, error) {
+	deadline, err := ackPostDeadline(sample, sessionExpiry, authorityExpiry, budget)
+	if err != nil || flow == nil {
+		return deadline, err
+	}
+	return ackGrantDeadline(sample, deadline, flow.grantUntil, budget)
+}
+
+func (flow *ackPostFlow) writeDeadline(sample transitionTimeSample, sessionExpiry, authorityExpiry time.Time, budget time.Duration) (time.Time, error) {
+	deadline, err := flow.deadline(sample, sessionExpiry, authorityExpiry, budget)
+	if errors.Is(err, privacy.Unauthorized) || (flow != nil && !flow.grantUntil.IsZero() &&
+		!sample.latest.Before(flow.grantUntil) && errors.Is(err, privacy.NotFound)) {
+		// El vencimiento se observó antes de enviar la escritura. Puede salir
+		// el rechazo sin liquidar ni transferir un control ya adquirido.
+		flow.uncertain = false
+	}
+	return deadline, err
 }
 
 // PrepareAckPost adquiere el control inicial y confirma la preparación interna del acuse.
@@ -47,10 +70,13 @@ func (d *DynamoDB) PrepareAckPost(ctx context.Context, request privacy.Ref, inv 
 		Session: ingress.Session, Actor: ingress.Actor, Channel: ingress.Channel,
 		Fence: privacy.Ref(id.String()), Invocation: ingress.Invocation, Generation: ingress.Generation,
 	}
-	flow := &ackPostFlow{invocation: inv}
+	if ingress.Grant != "" && ingress.Invocation != AckInvocationRef(inv.ID()) {
+		return nil, privacy.Unauthorized
+	}
+	flow := &ackPostFlow{invocation: inv, grant: ingress.Grant, grantSnapshot: ingress.GrantSnapshot}
 	err = d.reserveAckPost(ctx, request, attempt, opaqueKey, cmd, correlation, false, flow)
 	if errors.Is(err, errAckPostCondition) {
-		err = d.reserveAckPost(ctx, request, attempt, opaqueKey, cmd, correlation, true, nil)
+		err = d.reserveAckPost(ctx, request, attempt, opaqueKey, cmd, correlation, true, flow)
 	}
 	if err != nil && flow.uncertain {
 		err = errors.Join(ErrAckPostOccupied, err)
@@ -138,11 +164,12 @@ func (d *DynamoDB) verifyAckPrepared(ctx context.Context, pk string, attempt req
 		return privacy.Unavailable
 	}
 	err = d.reserveAckPost(ctx, result.RequestID, attempt, opaqueKey, cmd, correlation, false, &ackPostFlow{
+		invocation: flow.invocation, grant: flow.grant, grantSnapshot: flow.grantSnapshot,
 		check: func(current []types.TransactWriteItem, sample transitionTimeSample, sessionExpiry, authorityExpiry time.Time) error {
 			if !reflect.DeepEqual(guards, current) {
 				return privacy.Conflict
 			}
-			if _, err := ackPostDeadline(sample, sessionExpiry, authorityExpiry, budget); err != nil {
+			if _, err := flow.deadline(sample, sessionExpiry, authorityExpiry, budget); err != nil {
 				return err
 			}
 			// Los predicados exactos se evalúan juntos, sin modificar filas.
@@ -177,7 +204,7 @@ func (d *DynamoDB) verifyAckPrepared(ctx context.Context, pk string, attempt req
 		flow.prepared = &AckPostCapability{state: &ackSend{
 			store: d, invocation: flow.invocation, posting: posting, raw: raw, envelope: envelope, correlation: correlation,
 			control: controlKey, reservation: reservationKey, guards: guards, resultGuard: d.transitionGuard(resultKey, "payload", row["payload"]),
-			authority: authKey, delivery: delivery, budget: budget, lastSample: *lastSample, authorityFrom: authorityFrom, authorityUntil: authorityUntil, preparedDenial: err != nil,
+			grantGuard: flow.grantGuard, grantUntil: flow.grantUntil, authority: authKey, delivery: delivery, budget: budget, lastSample: *lastSample, authorityFrom: authorityFrom, authorityUntil: authorityUntil, preparedDenial: err != nil,
 		}}
 	}
 	return err
