@@ -82,3 +82,35 @@ func TestAckPostDeadlineAnchoredToSample(t *testing.T) {
 		})
 	}
 }
+
+func TestAckGrantDeadlineKeepsAuthorityClassification(t *testing.T) {
+	started := time.Now()
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	sample := transitionTimeSample{started: started, earliest: now, latest: now}
+	const margin = time.Second
+	for _, tc := range []struct {
+		name               string
+		session, authority time.Duration
+		grant              time.Duration
+		want               error
+	}{
+		{"grant_at_expiry", time.Minute, time.Minute, 0, privacy.Unauthorized},
+		{"grant_at_margin", time.Minute, time.Minute, margin, privacy.Unauthorized},
+		{"session_expired", 0, time.Minute, 0, privacy.TokenExpired},
+		{"authority_expired", time.Minute, 0, 0, privacy.NotFound},
+		{"authority_at_margin", time.Minute, margin, 2 * margin, privacy.Conflict},
+		{"grant_limits_deadline", time.Minute, time.Minute, 2 * margin, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flow := &ackPostFlow{grantUntil: now.Add(tc.grant), uncertain: true}
+			deadline, err := flow.writeDeadline(sample, now.Add(tc.session), now.Add(tc.authority), margin)
+			wantUncertain := tc.want != privacy.Unauthorized && tc.want != privacy.NotFound
+			if !errors.Is(err, tc.want) || flow.uncertain != wantUncertain {
+				t.Fatalf("plazo: esperado %v, obtenido %v, control incierto %t", tc.want, err, flow.uncertain)
+			}
+			if err == nil && !deadline.Equal(started.Add(margin)) {
+				t.Fatalf("plazo sin el límite monotónico del grant: %v", deadline)
+			}
+		})
+	}
+}

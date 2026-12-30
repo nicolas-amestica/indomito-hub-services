@@ -145,8 +145,9 @@ type ackIngressContextKey struct{}
 // AckIngress identifica una petición autenticada y autorizada por el ingreso privado.
 // Invocation identifica la atestación persistida.
 type AckIngress struct {
-	Session, Actor, Channel, Invocation privacy.Ref
-	Generation                          uint64
+	Grant, Session, Actor, Channel, Invocation privacy.Ref
+	GrantSnapshot                              string
+	Generation                                 uint64
 }
 
 // WithAckIngress acredita la autorización previa del flujo desde el ingreso privado.

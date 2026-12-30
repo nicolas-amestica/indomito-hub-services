@@ -18,7 +18,15 @@ import (
 	"ind-hub-api-gox-sls-pri-gh/services/api-privacy/persistence"
 )
 
-const ackRoute = "POST /v1/privacidad/solicitudes/{id}/entrega/acuses"
+const ackRoute = persistence.AckRoute
+
+// newPrivateAckPreparation composes trusted Gateway ingress with the durable output flow.
+func newPrivateAckPreparation(store *persistence.DynamoDB, margin time.Duration) prepareResponse {
+	if store == nil {
+		return nil
+	}
+	return newAckPreparation(store, store.ResolveAckGateway, margin)
+}
 
 // The resolver must independently attest session, actor, channel and generation.
 // The runtime request ID always comes from /next.
@@ -43,7 +51,7 @@ func newAckPreparation(store *persistence.DynamoDB, resolve resolveAckIngress, m
 			event.RouteKey != ackRoute || event.RequestContext.HTTP.Method != http.MethodPost {
 			return ackHTTPError(privacy.Malformed)
 		}
-		ingress, err := resolve(ctx, inv.id, event)
+		ingress, err := resolve(ctx, inv.runtime.ID(), event)
 		if err != nil {
 			return ackHTTPError(err)
 		}

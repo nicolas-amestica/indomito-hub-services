@@ -29,6 +29,11 @@ type ackPostSession struct {
 	Revoked              bool
 }
 
+func (s ackPostSession) validIngress(id, actor, channel privacy.Ref) bool {
+	return s.ID == id && s.Actor == actor && s.Channel == channel &&
+		s.Version != 0 && !s.Revoked && !s.ValidFrom.IsZero() && s.ExpiresAt.After(s.ValidFrom)
+}
+
 type ackPostOwner struct {
 	deliveryIdentity
 	Session, Channel, Fence, Invocation privacy.Ref
@@ -98,17 +103,45 @@ func (d *DynamoDB) reserveAckPost(ctx context.Context, request privacy.Ref, atte
 	}
 	pk := "REQUEST#" + string(request)
 	reader := deliveryGuardReader{store: d}
+	var grant ackGatewayGrant
+	if flow != nil && flow.grant != "" {
+		var err error
+		grant, err = readAckGrant(ctx, &reader, flow.grant, request, flow.invocation.ID())
+		if err != nil {
+			return err
+		}
+		if grant.Session != attempt.Session || grant.Actor != attempt.Actor || grant.Channel != attempt.Channel ||
+			grant.Generation != attempt.Generation || ackGrantSnapshot(reader.guards[0].ConditionCheck) != flow.grantSnapshot {
+			return privacy.Unauthorized
+		}
+		flow.grantGuard = reader.guards[0].ConditionCheck
+		flow.grantUntil = grant.ExpiresAt
+	}
 	var session ackPostSession
 	if err := reader.read(ctx, key("DELIVERY_SESSION", string(attempt.Session)), &session); err != nil {
 		return ackPostDenial(err, privacy.Unauthorized)
 	}
-	if session.ID != attempt.Session || session.Actor != attempt.Actor || session.Channel != attempt.Channel ||
-		session.Version == 0 || session.Revoked || session.ValidFrom.IsZero() || !session.ExpiresAt.After(session.ValidFrom) {
+	if !session.validIngress(attempt.Session, attempt.Actor, attempt.Channel) {
 		return privacy.Unauthorized
 	}
 	before, err := d.sampleTransitionTime(ctx)
 	if err != nil {
 		return err
+	}
+	if flow != nil && flow.grant != "" {
+		if session.Version != grant.SessionVersion {
+			return privacy.Unauthorized
+		}
+		if _, err := before.validUntil(grant.ExpiresAt, privacy.Unauthorized); err != nil {
+			if err != privacy.Unauthorized {
+				return err
+			}
+			if flow.acquired && !denialOnly {
+				// La relectura tras adquirir precede a la transacción de commit.
+				flow.uncertain = false
+			}
+			return reader.expiredAckGrant(ctx, grant, session, before)
+		}
 	}
 	if _, err := before.validUntil(session.ExpiresAt, privacy.TokenExpired); err != nil {
 		return err
@@ -120,36 +153,13 @@ func (d *DynamoDB) reserveAckPost(ctx context.Context, request privacy.Ref, atte
 		return privacy.Forbidden
 	}
 
-	var active activeDelivery
-	if err := reader.read(ctx, key(pk, "DELIVERY_ACTIVE"), &active); err != nil {
-		return ackPostDenial(err, privacy.NotFound)
+	var generation uint64
+	if flow != nil && flow.grant != "" {
+		generation = grant.Generation
 	}
-	identity := active.deliveryIdentity
-	if session.Binding.RequestID == request && session.Binding.Generation != identity.Generation {
-		return privacy.Unauthorized
-	}
-	if active.Status != "USABLE" || identity.RequestID != request || identity.Recipient != session.Actor ||
-		!validOpaqueRef(identity.DeliveryID) || identity.Generation == 0 || identity.ResponseVersion == 0 {
-		return privacy.NotFound
-	}
-	var response deliveryResponse
-	if err := reader.read(ctx, key(pk, "DELIVERY_RESPONSE"), &response); err != nil {
-		return ackPostDenial(err, privacy.NotFound)
-	}
-	var delivery privateDelivery
-	if err := reader.read(ctx, key(pk, "DELIVERY#"+string(identity.DeliveryID)), &delivery); err != nil {
-		return ackPostDenial(err, privacy.NotFound)
-	}
-	if response.RequestID != request || response.Recipient != session.Actor || response.Channel != session.Channel ||
-		response.ResponseVersion != identity.ResponseVersion || !delivery.matches(response, identity) {
-		return privacy.NotFound
-	}
-	if delivery.Decision == domain.Unverified {
-		if session.Binding != identity {
-			return privacy.NotFound
-		}
-	} else if session.Binding != (deliveryIdentity{}) {
-		return privacy.NotFound
+	identity, response, delivery, err := reader.readAckDelivery(ctx, pk, request, session, generation)
+	if err != nil {
+		return err
 	}
 	from, until, err := reader.authority(ctx, pk, delivery, identity)
 	if err != nil {
@@ -190,6 +200,46 @@ func (d *DynamoDB) reserveAckPost(ctx context.Context, request privacy.Ref, atte
 		return flow.check(reader.guards, before, session.ExpiresAt, until)
 	}
 	return d.reserveAckPosting(ctx, &reader, pk, identity, delivery, attempt, session, opaqueKey, cmd, correlation, current.UpdatedAt, from, until, flow)
+}
+
+// readAckDelivery agrega a la transacción las condiciones del enlace de entrega vigente.
+func (reader *deliveryGuardReader) readAckDelivery(ctx context.Context, pk string, request privacy.Ref,
+	session ackPostSession, generation uint64) (deliveryIdentity, deliveryResponse, privateDelivery, error) {
+	var active activeDelivery
+	if err := reader.read(ctx, key(pk, "DELIVERY_ACTIVE"), &active); err != nil {
+		return deliveryIdentity{}, deliveryResponse{}, privateDelivery{}, ackPostDenial(err, privacy.NotFound)
+	}
+	identity := active.deliveryIdentity
+	if generation != 0 && identity.Generation != generation {
+		return deliveryIdentity{}, deliveryResponse{}, privateDelivery{}, privacy.Unauthorized
+	}
+	if session.Binding.RequestID == request && session.Binding.Generation != identity.Generation {
+		return deliveryIdentity{}, deliveryResponse{}, privateDelivery{}, privacy.Unauthorized
+	}
+	if active.Status != "USABLE" || identity.RequestID != request || identity.Recipient != session.Actor ||
+		!validOpaqueRef(identity.DeliveryID) || identity.Generation == 0 || identity.ResponseVersion == 0 {
+		return deliveryIdentity{}, deliveryResponse{}, privateDelivery{}, privacy.NotFound
+	}
+	var response deliveryResponse
+	if err := reader.read(ctx, key(pk, "DELIVERY_RESPONSE"), &response); err != nil {
+		return deliveryIdentity{}, deliveryResponse{}, privateDelivery{}, ackPostDenial(err, privacy.NotFound)
+	}
+	var delivery privateDelivery
+	if err := reader.read(ctx, key(pk, "DELIVERY#"+string(identity.DeliveryID)), &delivery); err != nil {
+		return deliveryIdentity{}, deliveryResponse{}, privateDelivery{}, ackPostDenial(err, privacy.NotFound)
+	}
+	if response.RequestID != request || response.Recipient != session.Actor || response.Channel != session.Channel ||
+		response.ResponseVersion != identity.ResponseVersion || !delivery.matches(response, identity) {
+		return deliveryIdentity{}, deliveryResponse{}, privateDelivery{}, privacy.NotFound
+	}
+	if delivery.Decision == domain.Unverified {
+		if session.Binding != identity {
+			return deliveryIdentity{}, deliveryResponse{}, privateDelivery{}, privacy.NotFound
+		}
+	} else if session.Binding != (deliveryIdentity{}) {
+		return deliveryIdentity{}, deliveryResponse{}, privateDelivery{}, privacy.NotFound
+	}
+	return identity, response, delivery, nil
 }
 
 func ackPostDenial(err error, code privacy.Code) error {
@@ -233,9 +283,12 @@ func (d *DynamoDB) reserveAckPosting(ctx context.Context, reader *deliveryGuardR
 		if err != nil {
 			return privacy.Internal
 		}
+		authKey := key(pk, "DELIVERY_ACK_AUTH#"+string(attempt.Invocation))
 		var auth deliveryAckAuthorization
-		if err := reader.read(ctx, key(pk, "DELIVERY_ACK_AUTH#"+string(attempt.Invocation)), &auth); err != nil {
-			return ackPostDenial(err, privacy.Unavailable)
+		if flow.grant == "" {
+			if err := reader.read(ctx, authKey, &auth); err != nil {
+				return ackPostDenial(err, privacy.Unavailable)
+			}
 		}
 		sample, err := d.sampleTransitionTime(ctx)
 		if err != nil {
@@ -244,9 +297,22 @@ func (d *DynamoDB) reserveAckPosting(ctx context.Context, reader *deliveryGuardR
 		if sample.earliest.Before(session.ValidFrom) || sample.earliest.Before(from) {
 			return privacy.Unavailable
 		}
-		deadline, err := ackPostDeadline(sample, session.ExpiresAt, until, budget)
+		deadline, err := flow.writeDeadline(sample, session.ExpiresAt, until, budget)
 		if err != nil {
 			return err
+		}
+		acquisition := reader.guards
+		if flow.grant != "" {
+			auth = deliveryAckAuthorization{
+				deliveryIdentity: identity, InvocationID: attempt.Invocation, EvidenceID: privacy.NewCorrelation().ID(),
+				AuthenticatedActor: session.Actor, Channel: session.Channel, AuthorityVersion: delivery.AuthorityVersion,
+				Issuer: deliveryAckIssuer, Permission: session.Permission, AuthenticatedAt: sample.earliest,
+			}
+			attestation, err := d.ackPayloadAction(authKey, auth)
+			if err != nil {
+				return err
+			}
+			acquisition = append(acquisition, attestation)
 		}
 		if auth.deliveryIdentity != identity || auth.InvocationID != attempt.Invocation ||
 			auth.AuthenticatedActor != session.Actor || auth.Channel != session.Channel ||
@@ -258,7 +324,7 @@ func (d *DynamoDB) reserveAckPosting(ctx context.Context, reader *deliveryGuardR
 			return privacy.Conflict
 		}
 		flow.uncertain = true
-		if err := d.acquireAckControl(ctx, controlKey, control, owner, string(acquired), reader.guards,
+		if err := d.acquireAckControl(ctx, controlKey, control, owner, string(acquired), acquisition,
 			minAckDeadline(deadline, integrationDeadline.Add(-budget), sample.started.Add(budget))); err != nil {
 			flow.uncertain = !errors.Is(err, errAckPostCondition) && !errors.Is(err, privacy.Conflict)
 			return err
@@ -367,7 +433,7 @@ func (d *DynamoDB) reserveAckPosting(ctx context.Context, reader *deliveryGuardR
 	if commitTime.earliest.Before(sample.earliest) || commitTime.earliest.Before(session.ValidFrom) {
 		return privacy.Unavailable
 	}
-	deadline, err := ackPostDeadline(commitTime, session.ExpiresAt, until, budget)
+	deadline, err := flow.writeDeadline(commitTime, session.ExpiresAt, until, budget)
 	if err != nil {
 		return err
 	}
@@ -421,7 +487,7 @@ func (d *DynamoDB) reserveAckPosting(ctx context.Context, reader *deliveryGuardR
 	if sendTime.earliest.Before(commitTime.earliest) {
 		return privacy.Unavailable
 	}
-	sendDeadline, err := ackPostDeadline(sendTime, session.ExpiresAt, until, budget)
+	sendDeadline, err := flow.writeDeadline(sendTime, session.ExpiresAt, until, budget)
 	if err != nil {
 		return err
 	}
@@ -454,7 +520,7 @@ func (d *DynamoDB) reserveAckPosting(ctx context.Context, reader *deliveryGuardR
 		if err != nil || confirmed.earliest.Before(lastSample.earliest) || confirmed.latest.Before(lastSample.latest) {
 			return privacy.Unavailable
 		}
-		if _, err := ackPostDeadline(confirmed, session.ExpiresAt, until, budget); err != nil {
+		if _, err := flow.deadline(confirmed, session.ExpiresAt, until, budget); err != nil {
 			return err
 		}
 		if commitCtx.Err() != nil || !time.Now().Before(deadline) {
@@ -504,6 +570,18 @@ func ackPostDeadline(sample transitionTimeSample, sessionExpiry, authorityExpiry
 		return time.Time{}, privacy.Conflict
 	}
 	return deadline, nil
+}
+
+// Conserva la clasificación de sesión y autoridad antes de limitar por el grant.
+func ackGrantDeadline(sample transitionTimeSample, deadline, grantExpiry time.Time, margin time.Duration) (time.Time, error) {
+	if grantExpiry.IsZero() {
+		return deadline, nil
+	}
+	bound := sample.started.Add(grantExpiry.Sub(sample.latest) - margin)
+	if !sample.latest.Before(grantExpiry) || !time.Now().Before(bound) {
+		return time.Time{}, privacy.Unauthorized
+	}
+	return minAckDeadline(deadline, bound), nil
 }
 
 // La planificación valida las lecturas con una muestra previa. Solo las dos

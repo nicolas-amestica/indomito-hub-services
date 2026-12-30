@@ -262,13 +262,16 @@ func TestAckSuccessVigency(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		at, previous time.Time
+		expiredGrant bool
 		want         error
 	}{
-		{"valid", now, now, nil},
-		{"session has not started", now.Add(-3 * time.Minute), now, privacy.Unauthorized},
-		{"authority has not started", now.Add(-90 * time.Second), now, privacy.NotFound},
-		{"clock regressed within both windows", now.Add(-time.Second), now, privacy.Unavailable},
-		{"session expired", now.Add(time.Hour), now, privacy.TokenExpired},
+		{"valid", now, now, false, nil},
+		{"session has not started", now.Add(-3 * time.Minute), now, false, privacy.Unauthorized},
+		{"authority has not started", now.Add(-90 * time.Second), now, false, privacy.NotFound},
+		{"clock regressed within both windows", now.Add(-time.Second), now, false, privacy.Unavailable},
+		{"session expired", now.Add(2 * time.Hour), now, false, privacy.TokenExpired},
+		{"grant expired", now.Add(time.Minute), now, true, privacy.Unauthorized},
+		{"authority and grant expired", now.Add(time.Hour), now, true, privacy.NotFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -277,10 +280,14 @@ func TestAckSuccessVigency(t *testing.T) {
 				store: &DynamoDB{transitionTime: func(context.Context) (time.Time, time.Time, error) {
 					return tc.at, tc.at, nil
 				}},
-				sessionFrom: now.Add(-2 * time.Minute), sessionUntil: now.Add(time.Hour),
+				sessionFrom: now.Add(-2 * time.Minute), sessionUntil: now.Add(2 * time.Hour),
 				authorityFrom: now.Add(-time.Minute), authorityUntil: now.Add(time.Hour),
 				lastSample:   transitionTimeSample{earliest: tc.previous, latest: tc.previous},
 				sendDeadline: time.Now().Add(8 * time.Second), budget: time.Second,
+			}
+			if tc.expiredGrant {
+				s.grantGuard = &types.ConditionCheck{}
+				s.grantUntil = tc.at
 			}
 			if _, err := s.vigencyDeadline(ctx); !errors.Is(err, tc.want) {
 				t.Fatalf("guarda de permiso: esperaba %v, obtuvo %v", tc.want, err)
