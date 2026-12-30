@@ -193,3 +193,44 @@ func TestManualRequiresPinnedRevisionOnUpdate(t *testing.T) {
 }
 
 func timeNowForTest() time.Time { return time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC) }
+
+func TestDraftPinsManual(t *testing.T) {
+	for _, target := range []domain.Status{domain.StatusDraft, domain.StatusPendingApproval} {
+		t.Run(string(target), func(t *testing.T) {
+			app, req, fixture, _ := approvalFixture(t)
+			fixture.item["status"] = &ddbtypes.AttributeValueMemberS{Value: "DRAFT"}
+			revision, items := approvedTemplateFixture(t, manualContent())
+			key := templateFlowKey(fixture.item)
+			items[key] = fixture.item
+			db := &templateFlowDB{items: items}
+			app.DDB, app.DDBTransactions = db, db
+			var body UpdateRequest
+			if err := json.Unmarshal([]byte(req.Body), &body); err != nil {
+				t.Fatal(err)
+			}
+			body.Content.PaymentMode = domain.PaymentModeManual
+			body.Status = target
+			raw, _ := json.Marshal(body)
+			req.Body = string(raw)
+			response, err := updateContract(context.Background(), req, app)
+			if err != nil || response.StatusCode != 200 {
+				t.Fatalf("status %d %v", response.StatusCode, err)
+			}
+			var saved domain.Item
+			if err := attributevalue.UnmarshalMap(items[key], &saved); err != nil {
+				t.Fatal(err)
+			}
+			if saved.TemplateRevisionID != revision.ID || saved.TemplateID != revision.TemplateID || saved.Status != target || saved.Version != body.Version+1 || saved.Content.PaymentMode != domain.PaymentModeManual {
+				t.Fatal("incorrect contract")
+			}
+			ref := domain.TemplatePK(revision.TemplateID) + "/REFERENCE#" + revision.ID + "#" + saved.ID
+			want := 2
+			if target == domain.StatusPendingApproval {
+				want++
+			}
+			if items[ref] == nil || len(db.transactions) != 1 || len(db.transactions[0]) != want {
+				t.Fatal("missing atomic reference or audit")
+			}
+		})
+	}
+}

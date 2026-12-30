@@ -108,6 +108,10 @@ func HandleCreate(ctx context.Context, req events.APIGatewayV2HTTPRequest) (even
 	return createContract(ctx, req, app)
 }
 
+func templateReference(item domain.Item) (map[string]ddbtypes.AttributeValue, error) {
+	return attributevalue.MarshalMap(map[string]any{"pk": domain.TemplatePK(item.TemplateID), "sk": "REFERENCE#" + item.TemplateRevisionID + "#" + item.ID, "entity": "SERVICE_CONTRACT_TEMPLATE_REFERENCE", "contractId": item.ID, "createdAt": item.UpdatedAt})
+}
+
 func createContract(ctx context.Context, req events.APIGatewayV2HTTPRequest, app *App) (events.APIGatewayV2HTTPResponse, error) {
 	var body CreateRequest
 	if err := lambdautil.BindJSON(req, &body); err != nil {
@@ -143,7 +147,7 @@ func createContract(ctx context.Context, req events.APIGatewayV2HTTPRequest, app
 	if err != nil {
 		return errorResponse(500, err.Error()), nil
 	}
-	referenceRaw, err := attributevalue.MarshalMap(map[string]any{"pk": domain.TemplatePK(templateID), "sk": "REFERENCE#" + revision.ID + "#" + item.ID, "entity": "SERVICE_CONTRACT_TEMPLATE_REFERENCE", "contractId": item.ID, "createdAt": item.CreatedAt})
+	referenceRaw, err := templateReference(item)
 	if err != nil {
 		return errorResponse(500, err.Error()), nil
 	}
@@ -238,9 +242,6 @@ func updateContract(ctx context.Context, req events.APIGatewayV2HTTPRequest, app
 			return errorResponse(http.StatusConflict, "La modalidad no coincide con la revisión fijada al contrato."), nil
 		}
 	}
-	if current.TemplateRevisionID == "" && body.Content.EffectivePaymentMode() == domain.PaymentModeManual {
-		return errorResponse(http.StatusConflict, "La modalidad MANUAL requiere una revisión de plantilla fijada al contrato."), nil
-	}
 	if body.Status == "" {
 		body.Status = current.Status
 	}
@@ -268,6 +269,27 @@ func updateContract(ctx context.Context, req events.APIGatewayV2HTTPRequest, app
 	}
 	if body.ProgramReference != nil && strings.TrimSpace(body.ProgramReference.ID) != strings.TrimSpace(body.ProgramID) {
 		return errorResponse(400, "La referencia del programa no coincide con programId."), nil
+	}
+	pinManual := current.TemplateRevisionID == "" && body.Content.EffectivePaymentMode() == domain.PaymentModeManual
+	if pinManual {
+		if current.Status != domain.StatusDraft || (body.Status != domain.StatusDraft && body.Status != domain.StatusPendingApproval) {
+			return errorResponse(http.StatusConflict, "La modalidad MANUAL requiere una revisión de plantilla fijada al contrato."), nil
+		}
+		if current.TemplateID == "" {
+			current.TemplateID = defaultServiceContractTemplateID
+		}
+		head, code, headErr := getTemplateHead(ctx, app, current.TemplateID, domain.PaymentModeManual)
+		if headErr != nil {
+			return errorResponse(code, headErr.Error()), nil
+		}
+		revision, code, revisionErr := getTemplateRevision(ctx, app, current.TemplateID, head.RevisionID)
+		if revisionErr != nil {
+			return errorResponse(code, revisionErr.Error()), nil
+		}
+		if revision.ID == "" || revision.ID != head.RevisionID || revision.TemplateID != current.TemplateID || revision.Status != domain.TemplateStatusApproved || revision.PaymentMode != domain.PaymentModeManual {
+			return errorResponse(409, "La plantilla MANUAL vigente no tiene una revisión aprobada válida."), nil
+		}
+		current.TemplateRevisionID = revision.ID
 	}
 	current.Content = body.Content
 	current.Content.PaymentPortal = nil // Nunca aceptar código ni URL propuestos por el navegador.
@@ -321,15 +343,24 @@ func updateContract(ctx context.Context, req events.APIGatewayV2HTTPRequest, app
 	if err != nil {
 		return errorResponse(500, err.Error()), nil
 	}
-	if statusChanged {
-		audit := domain.StatusAuditItem{PK: domain.PK(id), SK: fmt.Sprintf("AUDIT#%s#%s", current.UpdatedAt, domain.NewID()), Entity: "CONTRACT_STATUS_AUDIT", ContractID: id, From: previousStatus, To: body.Status, ChangedBy: changedBy, ChangedAt: current.UpdatedAt, Version: current.Version}
-		auditRaw, marshalErr := attributevalue.MarshalMap(audit)
-		if marshalErr != nil {
-			return errorResponse(500, marshalErr.Error()), nil
-		}
+	if statusChanged || pinManual {
 		writes := []ddbtypes.TransactWriteItem{
 			{Put: &ddbtypes.Put{TableName: aws.String(app.Config.ProgramsTableName), Item: raw, ConditionExpression: aws.String("#status <> :approved AND version = :version"), ExpressionAttributeNames: map[string]string{"#status": "status"}, ExpressionAttributeValues: map[string]ddbtypes.AttributeValue{":approved": &ddbtypes.AttributeValueMemberS{Value: string(domain.StatusApproved)}, ":version": &ddbtypes.AttributeValueMemberN{Value: fmt.Sprint(body.Version)}}}},
-			{Put: &ddbtypes.Put{TableName: aws.String(app.Config.ProgramsTableName), Item: auditRaw, ConditionExpression: aws.String("attribute_not_exists(pk)")}},
+		}
+		if pinManual {
+			referenceRaw, marshalErr := templateReference(current)
+			if marshalErr != nil {
+				return errorResponse(500, marshalErr.Error()), nil
+			}
+			writes = append(writes, ddbtypes.TransactWriteItem{Put: &ddbtypes.Put{TableName: aws.String(app.Config.ProgramsTableName), Item: referenceRaw, ConditionExpression: aws.String("attribute_not_exists(pk)")}})
+		}
+		if statusChanged {
+			audit := domain.StatusAuditItem{PK: domain.PK(id), SK: fmt.Sprintf("AUDIT#%s#%s", current.UpdatedAt, domain.NewID()), Entity: "CONTRACT_STATUS_AUDIT", ContractID: id, From: previousStatus, To: body.Status, ChangedBy: changedBy, ChangedAt: current.UpdatedAt, Version: current.Version}
+			auditRaw, marshalErr := attributevalue.MarshalMap(audit)
+			if marshalErr != nil {
+				return errorResponse(500, marshalErr.Error()), nil
+			}
+			writes = append(writes, ddbtypes.TransactWriteItem{Put: &ddbtypes.Put{TableName: aws.String(app.Config.ProgramsTableName), Item: auditRaw, ConditionExpression: aws.String("attribute_not_exists(pk)")}})
 		}
 		if body.Status == domain.StatusApproved && app.Config.PaymentsTableName != "" {
 			paymentWrites, buildErr := paymentApprovalWrites(app.Config.PaymentsTableName, current, paymentConfig)
