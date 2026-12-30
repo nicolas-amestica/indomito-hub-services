@@ -17,7 +17,7 @@ func UseCurrentTerms(content *Content) {
 // DueDates genera vencimientos civiles YYYY-MM-DD sin inferir el año ni desbordar febrero.
 // Mantiene el día pactado como ancla; en meses más cortos vence el último día del mes.
 func (i Installments) DueDates() ([]string, error) {
-	return calendar.MonthlyDates(i.StartYear, calendar.MonthNumber(i.StartMonth), i.StartDay, i.Quantity)
+	return calendar.InstallmentDates(i.StartYear, calendar.MonthNumber(i.StartMonth), i.StartDay, i.Quantity, i.FinalInstallment)
 }
 
 // ValidateBeforeDeparture impide pactar cuotas posteriores al plazo maximo de pago del viaje.

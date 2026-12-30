@@ -3,6 +3,7 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"ind-hub-api-gox-sls-pri-gh/libs/calendar"
 	"net/mail"
 	"regexp"
 	"strconv"
@@ -76,6 +77,8 @@ type Plan struct {
 	ServicesIncluded []Service `json:"servicesIncluded" dynamodbav:"servicesIncluded"`
 }
 type Installments struct {
+	FinalInstallment *calendar.FinalInstallment `json:"finalInstallment,omitempty" dynamodbav:"finalInstallment,omitempty"`
+
 	Quantity                   int    `json:"quantity" dynamodbav:"quantity"`
 	GroupInstallmentValue      int64  `json:"groupInstallmentValue" dynamodbav:"groupInstallmentValue"`
 	IndividualInstallmentValue int64  `json:"individualInstallmentValue" dynamodbav:"individualInstallmentValue"`
@@ -429,6 +432,14 @@ func NormalizePayments(content *Content) {
 		content.Payments.Installments.IndividualInstallmentValue = 0
 		return
 	}
+	if final := content.Payments.Installments.FinalInstallment; final != nil && content.PaymentMode == PaymentModeManual {
+		regular, err := final.RegularAmount(content.Payments.GroupBalance, int(quantity))
+		if err == nil {
+			content.Payments.Installments.GroupInstallmentValue = regular
+			content.Payments.Installments.IndividualInstallmentValue = ceilDivision(regular, int64(content.Payments.TotalPassengers))
+			return
+		}
+	}
 	content.Payments.Installments.GroupInstallmentValue = ceilDivision(content.Payments.GroupBalance, quantity)
 	content.Payments.Installments.IndividualInstallmentValue = ceilDivision(content.Payments.GroupBalance, quantity*int64(content.Payments.TotalPassengers))
 }
@@ -475,7 +486,15 @@ func ValidateContent(content Content) error {
 		}
 	}
 	payment := content.Payments
-	if payment.Conditions.RefundPolicyVersion >= 2 || payment.Installments.StartYear != 0 || payment.Installments.StartDay != 0 {
+	if final := payment.Installments.FinalInstallment; final != nil {
+		if content.PaymentMode != PaymentModeManual {
+			return errors.New("la cuota final diferenciada requiere pago manual")
+		}
+		if _, err := final.RegularAmount(payment.GroupBalance, payment.Installments.Quantity); err != nil {
+			return err
+		}
+	}
+	if payment.Installments.FinalInstallment != nil || payment.Conditions.RefundPolicyVersion >= 2 || payment.Installments.StartYear != 0 || payment.Installments.StartDay != 0 {
 		if err := payment.Installments.ValidateBeforeDeparture(trip.DepartureDate, payment.DaysBeforePayment); err != nil {
 			return err
 		}

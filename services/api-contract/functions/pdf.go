@@ -200,6 +200,9 @@ func validityNotice(c domain.Content) string {
 // dueDayNotice devuelve el aviso del día de vencimiento, o vacío si no se pactó.
 func dueDayNotice(c domain.Content) string {
 	i := c.Payments.Installments
+	if f := i.FinalInstallment; f != nil {
+		return fmt.Sprintf("Las cuotas regulares vencen el día %d de cada mes. La cuota final adicional de %s vence el %s.", i.StartDay, money(f.Amount), displayDate(f.DueDate+"T00:00:00Z"))
+	}
 	if i.StartDay > 0 && i.StartYear > 0 {
 		return fmt.Sprintf("El vencimiento será el día %d de cada mes; si un mes no contempla dicho día, vencerá el último día de ese mes, manteniéndose el día originalmente pactado para los meses siguientes.", i.StartDay)
 	}
@@ -240,7 +243,12 @@ func templateValues(c domain.Content) map[string]string {
 	if dates, err := p.Installments.DueDates(); err == nil && len(dates) > 0 {
 		start = displayDate(dates[0] + "T00:00:00Z")
 	}
+	regularCount := p.Installments.Quantity
 	amounts := exactGroupInstallmentAmounts(p.GroupBalance, p.Installments.Quantity)
+	if f := p.Installments.FinalInstallment; f != nil && regularCount > 1 {
+		regularCount--
+		amounts = append(exactGroupInstallmentAmounts(p.GroupBalance-f.Amount, regularCount), f.Amount)
+	}
 	formattedSchedule := make([]string, 0, len(amounts))
 	for index, amount := range amounts {
 		formattedSchedule = append(formattedSchedule, fmt.Sprintf("cuota %d: %s", index+1, money(amount)))
@@ -270,7 +278,7 @@ func templateValues(c domain.Content) map[string]string {
 		"payments.groupBalance":                     money(p.GroupBalance),
 		"payments.daysBeforePayment":                strconv.Itoa(p.DaysBeforePayment),
 		"payments.maxExchangeRate":                  money(p.MaxExchangeRate),
-		"payments.installments.quantity":            strconv.Itoa(p.Installments.Quantity),
+		"payments.installments.quantity":            strconv.Itoa(regularCount),
 		"payments.installments.groupValue":          money(p.Installments.GroupInstallmentValue),
 		"payments.installments.groupSchedule":       strings.Join(formattedSchedule, "; "),
 		"payments.installments.individualValue":     money(p.Installments.IndividualInstallmentValue),
@@ -327,7 +335,11 @@ func buildClauses(c domain.Content) []clause {
 	if dates, err := p.Installments.DueDates(); err == nil {
 		start = displayDate(dates[0] + "T00:00:00Z")
 	}
-	paymentClause := fmt.Sprintf("La cantidad inicial es de %d pasajeros pagantes, más %d pasajeros liberados de pago. El valor total por cada pasajero pagante asciende a %s, totalizando %s para el grupo. Al momento de la firma se efectuará un abono inicial de %s, quedando un saldo grupal de %s. Dicho saldo será pagado en %d cuotas mensuales, cada una por un valor grupal de %s, equivalentes a una cuota mensual individual de %s por cada pasajero pagante, a contar de %s.", p.TotalPassengers, p.FreePassengers, money(p.PricePerPerson), money(p.TotalGroup), money(p.DownPayment), money(p.GroupBalance), p.Installments.Quantity, money(p.Installments.GroupInstallmentValue), money(p.Installments.IndividualInstallmentValue), start)
+	regularCount := p.Installments.Quantity
+	if p.Installments.FinalInstallment != nil {
+		regularCount--
+	}
+	paymentClause := fmt.Sprintf("La cantidad inicial es de %d pasajeros pagantes, más %d pasajeros liberados de pago. El valor total por cada pasajero pagante asciende a %s, totalizando %s para el grupo. Al momento de la firma se efectuará un abono inicial de %s, quedando un saldo grupal de %s. Dicho saldo será pagado en %d cuotas mensuales, cada una por un valor grupal de %s, equivalentes a una cuota mensual individual de %s por cada pasajero pagante, a contar de %s.", p.TotalPassengers, p.FreePassengers, money(p.PricePerPerson), money(p.TotalGroup), money(p.DownPayment), money(p.GroupBalance), regularCount, money(p.Installments.GroupInstallmentValue), money(p.Installments.IndividualInstallmentValue), start)
 	if c.EffectivePaymentMode() == domain.PaymentModeGroup {
 		amounts := exactGroupInstallmentAmounts(p.GroupBalance, p.Installments.Quantity)
 		formatted := make([]string, 0, len(amounts))

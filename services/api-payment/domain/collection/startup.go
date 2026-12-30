@@ -2,6 +2,7 @@ package collection
 
 import (
 	"fmt"
+	"ind-hub-api-gox-sls-pri-gh/libs/calendar"
 	"sort"
 	"time"
 )
@@ -23,6 +24,8 @@ const (
 )
 
 type Startup struct {
+	FinalInstallment *calendar.FinalInstallment `json:"finalInstallment,omitempty" dynamodbav:"finalInstallment,omitempty"`
+
 	PaymentMode         string            `json:"paymentMode"`
 	InstitutionName     string            `json:"institutionName"`
 	Course              string            `json:"course"`
@@ -48,6 +51,9 @@ func Start(s Startup) ([]Account, error) {
 		s.PaymentMode = PaymentModeIndividual
 	}
 	if s.PaymentMode != PaymentModeIndividual && s.PaymentMode != PaymentModeGroup && s.PaymentMode != PaymentModeManual {
+		return nil, ErrInvalid
+	}
+	if s.FinalInstallment != nil && s.PaymentMode != PaymentModeManual {
 		return nil, ErrInvalid
 	}
 	if s.PaymentMode == PaymentModeManual && len(s.LookupKeys) > 0 {
@@ -78,8 +84,23 @@ func Start(s Startup) ([]Account, error) {
 		}
 		account := Account{ID: s.ContractID, TripID: s.TripID, ParticipantID: s.ContractID, PaymentMode: s.PaymentMode, InstitutionName: s.InstitutionName, Course: s.Course, Season: s.Season, Version: 1, Active: true, DepositAgreed: s.DepositAgreed, Installments: make([]Installment, 0, len(s.DueDates))}
 		balance := s.TotalAmount - s.DepositAgreed
+		var regular int64
+		if f := s.FinalInstallment; f != nil {
+			var err error
+			regular, err = f.RegularAmount(balance, len(s.DueDates))
+			if err != nil || s.DueDates[len(s.DueDates)-1] != f.DueDate {
+				return nil, ErrInvalid
+			}
+		}
 		for index, dueDate := range s.DueDates {
-			account.Installments = append(account.Installments, Installment{ID: fmt.Sprintf("%04d", index+1), DueDate: dueDate, Original: shareFirst(balance, len(s.DueDates), index)})
+			amount := shareFirst(balance, len(s.DueDates), index)
+			if s.FinalInstallment != nil {
+				amount = regular
+				if index == len(s.DueDates)-1 {
+					amount = s.FinalInstallment.Amount
+				}
+			}
+			account.Installments = append(account.Installments, Installment{ID: fmt.Sprintf("%04d", index+1), DueDate: dueDate, Original: amount})
 		}
 		if err := account.Validate(); err != nil {
 			return nil, err

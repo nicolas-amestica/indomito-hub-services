@@ -55,6 +55,8 @@ type approvedContract struct {
 			DownPayment       int64 `dynamodbav:"downPayment"`
 			DaysBeforePayment int   `dynamodbav:"daysBeforePayment"`
 			Installments      struct {
+				FinalInstallment *calendar.FinalInstallment `json:"finalInstallment,omitempty" dynamodbav:"finalInstallment,omitempty"`
+
 				Quantity   int    `dynamodbav:"quantity"`
 				StartMonth string `dynamodbav:"startMonth"`
 				StartYear  int    `dynamodbav:"startYear"`
@@ -77,6 +79,8 @@ type RosterMember struct {
 
 // SetupView devuelve condiciones aprobadas para revisión; el POST no acepta importes del navegador.
 type SetupView struct {
+	FinalInstallment *calendar.FinalInstallment `json:"finalInstallment,omitempty" dynamodbav:"finalInstallment,omitempty"`
+
 	PaymentMode         string         `json:"paymentMode"`
 	InstitutionName     string         `json:"institutionName"`
 	Course              string         `json:"course"`
@@ -120,7 +124,7 @@ func (s ContractSource) LoadApproved(ctx context.Context, id string) (SetupView,
 	}
 	p := c.Content.Payments
 	i := p.Installments
-	dates, err := calendar.MonthlyDates(i.StartYear, calendar.MonthNumber(i.StartMonth), i.StartDay, i.Quantity)
+	dates, err := calendar.InstallmentDates(i.StartYear, calendar.MonthNumber(i.StartMonth), i.StartDay, i.Quantity, i.FinalInstallment)
 	if err != nil {
 		return SetupView{}, collection.ErrInvalid
 	}
@@ -154,7 +158,12 @@ func (s ContractSource) LoadApproved(ctx context.Context, id string) (SetupView,
 	if p.DownPayment < 0 || p.DownPayment > totalGroup || (mode == collection.PaymentModeGroup && p.TotalGroup != totalGroup) {
 		return SetupView{}, collection.ErrInvalid
 	}
-	view := SetupView{PaymentMode: mode, InstitutionName: strings.TrimSpace(c.Content.Institution.Name), Course: strings.TrimSpace(c.Content.Institution.Course), Season: strings.TrimSpace(c.Period), TotalAmount: totalGroup, ContractID: id, ContractVersion: c.Version, TripName: c.Content.Plan.Name, DepartureDate: departure, FreeCount: p.FreePassengers, PricePerPayer: p.PricePerPerson, DepositAgreed: p.DownPayment, DueDates: dates, DaysBeforeDeparture: p.DaysBeforePayment, PolicyVersion: 2, TripCode: tripCode, Members: []RosterMember{}}
+	if f := i.FinalInstallment; f != nil {
+		if _, err := f.RegularAmount(totalGroup-p.DownPayment, i.Quantity); err != nil || mode != collection.PaymentModeManual || p.TotalGroup != totalGroup {
+			return SetupView{}, collection.ErrInvalid
+		}
+	}
+	view := SetupView{FinalInstallment: i.FinalInstallment, PaymentMode: mode, InstitutionName: strings.TrimSpace(c.Content.Institution.Name), Course: strings.TrimSpace(c.Content.Institution.Course), Season: strings.TrimSpace(c.Period), TotalAmount: totalGroup, ContractID: id, ContractVersion: c.Version, TripName: c.Content.Plan.Name, DepartureDate: departure, FreeCount: p.FreePassengers, PricePerPayer: p.PricePerPerson, DepositAgreed: p.DownPayment, DueDates: dates, DaysBeforeDeparture: p.DaysBeforePayment, PolicyVersion: 2, TripCode: tripCode, Members: []RosterMember{}}
 	seen := map[string]bool{}
 	for n, person := range c.Content.Passengers {
 		rut := strings.ToUpper(strings.NewReplacer(".", "", " ", "").Replace(strings.TrimSpace(person.DNI)))
@@ -185,7 +194,7 @@ func (v SetupView) Startup(version int64, freeIDs []string) (collection.Startup,
 		}
 		selected[id] = true
 	}
-	s := collection.Startup{PaymentMode: v.PaymentMode, InstitutionName: v.InstitutionName, Course: v.Course, Season: v.Season, TotalAmount: v.TotalAmount, TripID: v.ContractID, ContractID: v.ContractID, ContractVersion: v.ContractVersion, Approved: true, PricePerPayer: v.PricePerPayer, DepositAgreed: v.DepositAgreed, FreeCount: v.FreeCount, DueDates: v.DueDates, DepartureDate: v.DepartureDate, DaysBeforeDeparture: v.DaysBeforeDeparture}
+	s := collection.Startup{FinalInstallment: v.FinalInstallment, PaymentMode: v.PaymentMode, InstitutionName: v.InstitutionName, Course: v.Course, Season: v.Season, TotalAmount: v.TotalAmount, TripID: v.ContractID, ContractID: v.ContractID, ContractVersion: v.ContractVersion, Approved: true, PricePerPayer: v.PricePerPayer, DepositAgreed: v.DepositAgreed, FreeCount: v.FreeCount, DueDates: v.DueDates, DepartureDate: v.DepartureDate, DaysBeforeDeparture: v.DaysBeforeDeparture}
 	for _, member := range v.Members {
 		free := selected[member.ID]
 		delete(selected, member.ID)
