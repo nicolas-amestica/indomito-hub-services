@@ -183,7 +183,7 @@ func HandleList(ctx context.Context, req events.APIGatewayV2HTTPRequest) (events
 		KeyConditionExpression:    aws.String("gsiPeriodPk = :pk"),
 		ExpressionAttributeNames:  map[string]string{"#status": "status"},
 		ExpressionAttributeValues: map[string]ddbtypes.AttributeValue{":pk": &ddbtypes.AttributeValueMemberS{Value: domain.YearPK(year)}},
-		ProjectionExpression:      aws.String("id, period, #status, createdAt, updatedAt, planName, institutionName, destination, passengerCount, signatureStatus"),
+		ProjectionExpression:      aws.String("id, period, #status, createdAt, updatedAt, planName, institutionName, destination, passengerCount, signatureStatus, gsiPeriodSk"),
 		ScanIndexForward:          aws.Bool(false),
 	})
 	if err != nil {
@@ -315,7 +315,7 @@ func updateContract(ctx context.Context, req events.APIGatewayV2HTTPRequest, app
 		current.ApprovedBy = changedBy
 	}
 	current.GSIPeriodPK = domain.YearPK(period)
-	current.GSIPeriodSK = current.CreatedAt + "#" + id
+	current.GSIPeriodSK = current.PeriodSortKey()
 	current.RefreshSummary()
 	raw, err := attributevalue.MarshalMap(current)
 	if err != nil {

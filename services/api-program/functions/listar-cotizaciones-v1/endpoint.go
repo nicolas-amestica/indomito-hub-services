@@ -258,7 +258,7 @@ func queryFavorites(
 			"#schedule": "schedule",
 		},
 		ProjectionExpression: aws.String(
-			"#pk, #sk, #name, #content.#schedule, createdAt, updatedAt",
+			"#pk, #sk, #name, #content.#schedule, legacyTripSummary.tripStatus, createdAt, updatedAt",
 		),
 		ExpressionAttributeValues: map[string]types.AttributeValue{
 			":pk":       &types.AttributeValueMemberS{Value: partitionKey},

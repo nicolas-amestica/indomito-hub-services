@@ -77,6 +77,7 @@ type Favorite struct {
 // FavoriteSummary contiene los datos necesarios para listar una cotización y
 // presentar su duración y cantidades sin pedir cada favorito por separado.
 type FavoriteSummary struct {
+	TripStatus    string                  `json:"tripStatus,omitempty"`
 	CreatorEmail  string                  `json:"creatorEmail,omitempty"`
 	SharedOwnerID string                  `json:"sharedOwnerId,omitempty"`
 	ID            string                  `json:"id"`
@@ -130,6 +131,9 @@ type FavoriteSummary struct {
 // con los de `json` a propósito, para que la forma guardada y la forma
 // transmitida no puedan divergir.
 type FavoriteItem struct {
+	LegacyTripSummary *struct {
+		TripStatus string `dynamodbav:"tripStatus"`
+	} `dynamodbav:"legacyTripSummary,omitempty"`
 	PK string `dynamodbav:"pk"`
 	SK string `dynamodbav:"sk"`
 
@@ -225,8 +229,12 @@ func (i FavoriteItem) Summary() (FavoriteSummary, error) {
 		return FavoriteSummary{}, err
 	}
 
+	var tripStatus string
+	if i.LegacyTripSummary != nil {
+		tripStatus = i.LegacyTripSummary.TripStatus
+	}
 	return FavoriteSummary{
-		ID: id, Name: i.Name, Scope: scope, Schedule: i.Content.Schedule,
+		TripStatus: tripStatus, ID: id, Name: i.Name, Scope: scope, Schedule: i.Content.Schedule,
 		CreatedAt: i.CreatedAt, UpdatedAt: i.UpdatedAt,
 	}, nil
 }

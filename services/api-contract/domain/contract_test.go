@@ -150,3 +150,26 @@ func TestPaymentModeDefaultsToIndividualAndRejectsUnknown(t *testing.T) {
 		t.Fatal("expected invalid payment mode")
 	}
 }
+
+func TestLegacyOriginThroughPeriodIndex(t *testing.T) {
+	for _, origin := range []string{"", "LEGACY"} {
+		c := Contract{ID: "01ABC", CreatedAt: "2026-12-29", Origin: origin}
+		projected := Item{GSIPeriodSK: c.PeriodSortKey()}
+		if projected.Summary().Origin != origin || c.Summary().Origin != origin {
+			t.Fatalf("lost origin %q in contract summary", origin)
+		}
+		if origin == "" && projected.GSIPeriodSK != "2026-12-29#01ABC" {
+			t.Fatal("native key changed")
+		}
+	}
+}
+
+func TestCompletedLegacyTripSummary(t *testing.T) {
+	c := Contract{ID: "01ABC", Origin: "LEGACY", Status: StatusApproved, LegacyTripSummary: &LegacyTripSummary{TripStatus: "COMPLETED"}}
+	item := Item{GSIPeriodSK: c.PeriodSortKey(), Contract: Contract{Status: StatusApproved}}
+	for _, s := range []ContractSummary{c.Summary(), item.Summary()} {
+		if s.TripStatus != "COMPLETED" || s.Status != StatusApproved || s.Origin != "LEGACY" {
+			t.Fatalf("unexpected summary %+v", s)
+		}
+	}
+}

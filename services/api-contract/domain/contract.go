@@ -202,27 +202,39 @@ type StatusAuditItem struct {
 	Version    int    `dynamodbav:"version"`
 }
 
+type LegacyTripSummary struct {
+	TripStatus              string `dynamodbav:"tripStatus" json:"tripStatus"`
+	ReturnDate              string `dynamodbav:"returnDate" json:"returnDate"`
+	PaymentReportedByUser   string `dynamodbav:"paymentReportedByUser" json:"-"`
+	HistoricalPaymentsEntry string `dynamodbav:"historicalPaymentsEntry" json:"-"`
+	RecordedAt              string `dynamodbav:"recordedAt" json:"-"`
+}
+
 type Contract struct {
-	ID                 string            `json:"id" dynamodbav:"id"`
-	TemplateID         string            `json:"templateId,omitempty" dynamodbav:"templateId,omitempty"`
-	TemplateRevisionID string            `json:"templateRevisionId,omitempty" dynamodbav:"templateRevisionId,omitempty"`
-	ProgramID          string            `json:"programId,omitempty" dynamodbav:"programId,omitempty"`
-	ProgramReference   *ProgramReference `json:"programReference,omitempty" dynamodbav:"programReference,omitempty"`
-	Period             string            `json:"period" dynamodbav:"period"`
-	Status             Status            `json:"status" dynamodbav:"status"`
-	Content            Content           `json:"content" dynamodbav:"content"`
-	CreatedAt          string            `json:"createdAt" dynamodbav:"createdAt"`
-	UpdatedAt          string            `json:"updatedAt" dynamodbav:"updatedAt"`
-	Version            int               `json:"version" dynamodbav:"version"`
-	PDFDocument        *PDFDocument      `json:"pdfDocument,omitempty" dynamodbav:"pdfDocument,omitempty"`
-	ApprovedAt         string            `json:"approvedAt,omitempty" dynamodbav:"approvedAt,omitempty"`
-	ApprovedBy         string            `json:"approvedBy,omitempty" dynamodbav:"approvedBy,omitempty"`
-	SignatureStatus    SignatureStatus   `json:"signatureStatus,omitempty" dynamodbav:"signatureStatus,omitempty"`
-	SignedDocument     *SignedDocument   `json:"signedDocument,omitempty" dynamodbav:"signedDocument,omitempty"`
+	LegacyTripSummary  *LegacyTripSummary `dynamodbav:"legacyTripSummary,omitempty" json:"legacyTripSummary,omitempty"`
+	Origin             string             `json:"origin,omitempty" dynamodbav:"origin,omitempty"`
+	ID                 string             `json:"id" dynamodbav:"id"`
+	TemplateID         string             `json:"templateId,omitempty" dynamodbav:"templateId,omitempty"`
+	TemplateRevisionID string             `json:"templateRevisionId,omitempty" dynamodbav:"templateRevisionId,omitempty"`
+	ProgramID          string             `json:"programId,omitempty" dynamodbav:"programId,omitempty"`
+	ProgramReference   *ProgramReference  `json:"programReference,omitempty" dynamodbav:"programReference,omitempty"`
+	Period             string             `json:"period" dynamodbav:"period"`
+	Status             Status             `json:"status" dynamodbav:"status"`
+	Content            Content            `json:"content" dynamodbav:"content"`
+	CreatedAt          string             `json:"createdAt" dynamodbav:"createdAt"`
+	UpdatedAt          string             `json:"updatedAt" dynamodbav:"updatedAt"`
+	Version            int                `json:"version" dynamodbav:"version"`
+	PDFDocument        *PDFDocument       `json:"pdfDocument,omitempty" dynamodbav:"pdfDocument,omitempty"`
+	ApprovedAt         string             `json:"approvedAt,omitempty" dynamodbav:"approvedAt,omitempty"`
+	ApprovedBy         string             `json:"approvedBy,omitempty" dynamodbav:"approvedBy,omitempty"`
+	SignatureStatus    SignatureStatus    `json:"signatureStatus,omitempty" dynamodbav:"signatureStatus,omitempty"`
+	SignedDocument     *SignedDocument    `json:"signedDocument,omitempty" dynamodbav:"signedDocument,omitempty"`
 }
 
 // ContractSummary contiene únicamente las columnas necesarias para el listado.
 type ContractSummary struct {
+	TripStatus      string          `json:"tripStatus,omitempty"`
+	Origin          string          `json:"origin,omitempty" dynamodbav:"origin,omitempty"`
 	ID              string          `json:"id"`
 	PlanName        string          `json:"planName"`
 	InstitutionName string          `json:"institutionName"`
@@ -238,7 +250,7 @@ type ContractSummary struct {
 // Summary proyecta un contrato parcialmente leído al modelo liviano del listado.
 func (c Contract) Summary() ContractSummary {
 	return ContractSummary{
-		ID: c.ID, PlanName: c.Content.Plan.Name, InstitutionName: c.Content.Institution.Name,
+		TripStatus: c.tripStatus(), Origin: c.Origin, ID: c.ID, PlanName: c.Content.Plan.Name, InstitutionName: c.Content.Institution.Name,
 		Destination: c.Content.Trip.Destination, Period: c.Period,
 		PassengerCount: c.Content.Payments.TotalPassengers, Status: c.Status,
 		CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt, SignatureStatus: c.EffectiveSignatureStatus(),
@@ -270,8 +282,17 @@ func (i *Item) RefreshSummary() {
 
 // Summary construye la respuesta liviana desde los atributos proyectados por el GSI.
 func (i Item) Summary() ContractSummary {
+	// El índice documental proyecta la clave de orden, pero no origin.
+	tripStatus := i.tripStatus()
+	if strings.HasSuffix(i.GSIPeriodSK, "#COMPLETED#LEGACY") {
+		tripStatus = "COMPLETED"
+	}
+	origin := i.Origin
+	if strings.HasSuffix(i.GSIPeriodSK, "#LEGACY") {
+		origin = "LEGACY"
+	}
 	return ContractSummary{
-		ID: i.ID, PlanName: i.PlanName, InstitutionName: i.InstitutionName,
+		TripStatus: tripStatus, Origin: origin, ID: i.ID, PlanName: i.PlanName, InstitutionName: i.InstitutionName,
 		Destination: i.Destination, Period: i.Period, PassengerCount: i.PassengerCount,
 		Status: i.Status, CreatedAt: i.CreatedAt, UpdatedAt: i.UpdatedAt, SignatureStatus: i.EffectiveSignatureStatus(),
 	}
@@ -327,7 +348,7 @@ func NewItem(id, programID string, programReference *ProgramReference, period st
 	}
 	stamp := now.UTC().Format(time.RFC3339Nano)
 	c := Contract{ID: id, ProgramID: programID, ProgramReference: programReference, Period: period, Status: StatusDraft, Content: content, CreatedAt: stamp, UpdatedAt: stamp, Version: 1}
-	item := Item{PK: PK(id), SK: SK, GSIPeriodPK: YearPK(period), GSIPeriodSK: stamp + "#" + id, Contract: c}
+	item := Item{PK: PK(id), SK: SK, GSIPeriodPK: YearPK(period), GSIPeriodSK: c.PeriodSortKey(), Contract: c}
 	item.RefreshSummary()
 	return item, nil
 }
@@ -541,4 +562,23 @@ func validBirthDate(value string) bool {
 		}
 	}
 	return false
+}
+
+// PeriodSortKey conserva el orden cronológico y proyecta el origen en el índice existente.
+func (c Contract) PeriodSortKey() string {
+	key := c.CreatedAt + "#" + c.ID
+	if c.Origin == "LEGACY" {
+		if c.tripStatus() == "COMPLETED" {
+			key += "#COMPLETED"
+		}
+		key += "#LEGACY"
+	}
+	return key
+}
+
+func (c Contract) tripStatus() string {
+	if c.LegacyTripSummary != nil {
+		return c.LegacyTripSummary.TripStatus
+	}
+	return ""
 }
