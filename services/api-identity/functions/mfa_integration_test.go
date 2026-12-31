@@ -313,6 +313,9 @@ func TestMFAIntegration_LockoutAfterFailures(t *testing.T) {
 
 func TestMFAIntegration_AdminResetAndUserEditKeepsMFA(t *testing.T) {
 	h := newMFAHarness(t, "optional")
+	if err := put(h.ctx, h.app, domain.Profile{PK: "PROFILES", SK: "PROFILE#OPE", Code: "OPE", Active: true}); err != nil {
+		t.Fatal(err)
+	}
 	h.seedUser("admin", "admin@example.com", "ADMIN")
 	h.seedUser("u1", "op@example.com", "OPE")
 	_, data, _ := h.call(startMFASetup, "u1", "", nil)

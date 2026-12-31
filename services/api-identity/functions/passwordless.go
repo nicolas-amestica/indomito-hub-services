@@ -16,7 +16,14 @@ import (
 
 const passwordlessChallenge = "passkey-login"
 
-func startPasswordless(ctx context.Context, a *App) (events.APIGatewayV2HTTPResponse, error) {
+func startPasswordless(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) (events.APIGatewayV2HTTPResponse, error) {
+	origin := ""
+	if wantsRefresh(a, req) {
+		origin = refreshOrigin(a, req)
+		if origin == "" {
+			return refreshForbidden()
+		}
+	}
 	wa, err := a.webAuthn()
 	if err != nil {
 		return fail(500, "INTERNAL_ERROR", "No fue posible iniciar la verificación")
@@ -31,7 +38,7 @@ func startPasswordless(ctx context.Context, a *App) (events.APIGatewayV2HTTPResp
 	}
 	id, err := newChallengeID()
 	if err == nil {
-		err = put(ctx, a, mfaChallenge{PK: challengePK(id), SK: "MFA", Kind: passwordlessChallenge, Session: string(raw), ExpiresAt: time.Now().Add(passkeyCeremony).Unix()})
+		err = put(ctx, a, mfaChallenge{PK: challengePK(id), SK: "MFA", Kind: passwordlessChallenge, RefreshOrigin: origin, Session: string(raw), ExpiresAt: time.Now().Add(passkeyCeremony).Unix()})
 	}
 	if err != nil {
 		return fail(500, "INTERNAL_ERROR", "No fue posible iniciar la verificación")
@@ -39,13 +46,16 @@ func startPasswordless(ctx context.Context, a *App) (events.APIGatewayV2HTTPResp
 	return response(200, map[string]any{"challengeId": id, "options": options})
 }
 
-func finishPasswordless(ctx context.Context, a *App, id string, ch mfaChallenge, assertion json.RawMessage) (events.APIGatewayV2HTTPResponse, error) {
+func finishPasswordless(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest, id string, ch mfaChallenge, assertion json.RawMessage) (events.APIGatewayV2HTTPResponse, error) {
 	reject := func() (events.APIGatewayV2HTTPResponse, error) {
 		return fail(401, "INVALID_PASSKEY", "No fue posible verificar la llave de acceso")
 	}
 	parsed, err := protocol.ParseCredentialRequestResponseBytes(assertion)
 	if err != nil {
 		return reject()
+	}
+	if wantsRefresh(a, req) && (ch.RefreshOrigin != refreshOrigin(a, req) || ch.RefreshOrigin != parsed.Response.CollectedClientData.Origin) {
+		return refreshForbidden()
 	}
 	var session webauthn.SessionData
 	if json.Unmarshal([]byte(ch.Session), &session) != nil || session.UserVerification != protocol.VerificationRequired {
@@ -77,9 +87,5 @@ func finishPasswordless(ctx context.Context, a *App, id string, ch mfaChallenge,
 	}
 	recordPasskeyUse(ctx, a, account.ID, credential)
 	clearAuthFailures(ctx, a, account.ID)
-	data, err := sessionData(ctx, a, account)
-	if err != nil {
-		return fail(500, "INTERNAL_ERROR", "No fue posible iniciar la sesión")
-	}
-	return response(200, data)
+	return openIdentitySession(ctx, a, req, account, nil, passkeySK(credential.ID))
 }

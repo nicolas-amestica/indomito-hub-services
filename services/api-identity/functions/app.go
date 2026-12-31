@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/go-webauthn/webauthn/webauthn"
@@ -14,8 +15,13 @@ import (
 	"sync"
 )
 
+type identityDynamoDB interface {
+	awsddb.Client
+	TransactWriteItems(context.Context, *dynamodb.TransactWriteItemsInput, ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error)
+}
+
 type App struct {
-	DDB             awsddb.Client
+	DDB             identityDynamoDB
 	SSM             *ssm.Client
 	Table           string
 	SecretParam     string
@@ -32,6 +38,7 @@ type App struct {
 	PasskeyRPID     string
 	PasskeyRPName   string
 	PasskeyOrigins  []string
+	RefreshEnabled  bool
 	webAuthnOnce    sync.Once
 	webAuthnClient  *webauthn.WebAuthn
 	webAuthnInitErr error
@@ -65,7 +72,7 @@ func GetApp(ctx context.Context) (*App, error) {
 		if issuer == "" {
 			issuer = "Indomito Hub"
 		}
-		instance = &App{DDB: awsddb.New(a), SSM: ssm.NewFromConfig(a), Table: table, SecretParam: param, ResetEmailParam: resetEmailParam, ProfilePhotos: s3.NewFromConfig(a), PhotosBucket: photosBucket, MFAKeyParam: os.Getenv("MFA_KEY_PARAM"), MFAPolicy: os.Getenv("MFA_POLICY"), MFAIssuer: issuer, PasskeyRPID: strings.TrimSpace(os.Getenv("PASSKEY_RP_ID")), PasskeyRPName: strings.TrimSpace(os.Getenv("PASSKEY_RP_NAME")), PasskeyOrigins: splitList(os.Getenv("PASSKEY_ORIGINS"))}
+		instance = &App{DDB: awsddb.New(a), SSM: ssm.NewFromConfig(a), Table: table, SecretParam: param, ResetEmailParam: resetEmailParam, ProfilePhotos: s3.NewFromConfig(a), PhotosBucket: photosBucket, MFAKeyParam: os.Getenv("MFA_KEY_PARAM"), MFAPolicy: os.Getenv("MFA_POLICY"), MFAIssuer: issuer, PasskeyRPID: strings.TrimSpace(os.Getenv("PASSKEY_RP_ID")), PasskeyRPName: strings.TrimSpace(os.Getenv("PASSKEY_RP_NAME")), PasskeyOrigins: splitList(os.Getenv("PASSKEY_ORIGINS")), RefreshEnabled: os.Getenv("IDENTITY_REFRESH_ENABLED") == "true"}
 	})
 	return instance, appErr
 }

@@ -3,6 +3,7 @@
 import argparse
 import datetime
 import json
+import os
 import subprocess
 
 
@@ -12,10 +13,10 @@ def main():
     parser.add_argument('--stage', choices=['dev', 'prd'], default='dev')
     parser.add_argument('--apply', action='store_true', help='Sin esta opción solo prepara y muestra el cambio')
     args = parser.parse_args()
-    base = ['aws', '--profile', 'pa-' + args.stage, '--region', 'us-east-1', '--output', 'json', '--no-cli-pager']
+    base = ['aws', '--profile', 'pa-' + args.stage, '--region', 'us-east-1', '--output', 'json']
 
     def aws(*parts):
-        raw = subprocess.check_output(base + list(parts), text=True)
+        raw = subprocess.check_output(base + list(parts), text=True, env={**os.environ, "AWS_PAGER": ""})
         return json.loads(raw) if raw.strip() else {}
 
     identity = aws('sts', 'get-caller-identity')
@@ -59,6 +60,15 @@ def main():
                         raise SystemExit('Faltan concesiones en '+record['sk']+'. Revisar sin sobrescribir.')
             continue
         writes.append({'Put':{'TableName':table,'Item':wanted,'ConditionExpression':'attribute_not_exists(pk)'}})
+    if writes:
+        table_update = {
+            "TableName": table,
+            "Key": {"pk": {"S": "IAM#REVISION"}, "sk": {"S": "PERMISSIONS"}},
+            "UpdateExpression": "ADD #revision :one",
+            "ExpressionAttributeNames": {"#revision": "revision"},
+            "ExpressionAttributeValues": {":one": {"N": "1"}},
+        }
+        writes.append({"Update": table_update})
     print(json.dumps({'account':args.account_id,'stage':args.stage,'table':table,'changes':writes}, ensure_ascii=False, indent=2))
     if args.apply and writes:
         aws('dynamodb','transact-write-items','--transact-items',json.dumps(writes))

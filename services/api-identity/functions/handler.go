@@ -46,9 +46,17 @@ func Handle(ctx context.Context, req events.APIGatewayV2HTTPRequest) (events.API
 	if e != nil {
 		return fail(500, "CONFIGURATION_ERROR", "No fue posible iniciar el servicio")
 	}
+	return handleIdentity(ctx, app, req)
+}
+
+func handleIdentity(ctx context.Context, app *App, req events.APIGatewayV2HTTPRequest) (events.APIGatewayV2HTTPResponse, error) {
 	method := req.RequestContext.HTTP.Method
 	path := req.RawPath
 	switch {
+	case app.RefreshEnabled && method == "POST" && path == refreshPath+"/renovacion":
+		return manageRefresh(ctx, app, req, false)
+	case app.RefreshEnabled && method == "POST" && path == refreshPath+"/revocacion":
+		return manageRefresh(ctx, app, req, true)
 	case method == "POST" && path == "/auth/login":
 		return login(ctx, app, req)
 	case method == "POST" && path == "/auth/mfa/passkey/opciones":
@@ -127,20 +135,39 @@ func Handle(ctx context.Context, req events.APIGatewayV2HTTPRequest) (events.API
 		return fail(404, "NOT_FOUND", "Ruta no encontrada")
 	}
 }
+
+var errIdentityItemMissing = errors.New("not found")
+
 func get(ctx context.Context, a *App, pk, sk string, out any) error {
-	r, e := a.DDB.GetItem(ctx, &dynamodb.GetItemInput{TableName: &a.Table, Key: map[string]types.AttributeValue{"pk": &types.AttributeValueMemberS{Value: pk}, "sk": &types.AttributeValueMemberS{Value: sk}}, ConsistentRead: aws.Bool(true)})
-	if e != nil {
-		return e
+	item, err := getIdentityItem(ctx, a, pk, sk)
+	if err != nil {
+		return err
+	}
+	return attributevalue.UnmarshalMap(item, out)
+}
+
+func getIdentityItem(ctx context.Context, a *App, pk, sk string) (map[string]types.AttributeValue, error) {
+	r, err := a.DDB.GetItem(ctx, &dynamodb.GetItemInput{TableName: &a.Table, Key: identityKey(pk, sk), ConsistentRead: aws.Bool(true)})
+	if err != nil {
+		return nil, err
 	}
 	if len(r.Item) == 0 {
-		return errors.New("not found")
+		return nil, errIdentityItemMissing
 	}
-	return attributevalue.UnmarshalMap(r.Item, out)
+	return r.Item, nil
 }
+
+func identityKey(pk, sk string) map[string]types.AttributeValue {
+	return map[string]types.AttributeValue{"pk": &types.AttributeValueMemberS{Value: pk}, "sk": &types.AttributeValueMemberS{Value: sk}}
+}
+
 func put(ctx context.Context, a *App, v any) error {
 	m, e := attributevalue.MarshalMap(v)
 	if e != nil {
 		return e
+	}
+	if pk, ok := m["pk"].(*types.AttributeValueMemberS); ok && isPermissionRow(pk.Value) {
+		return writePermissionRow(ctx, a, types.TransactWriteItem{Put: &types.Put{TableName: &a.Table, Item: m}})
 	}
 	_, e = a.DDB.PutItem(ctx, &dynamodb.PutItemInput{TableName: &a.Table, Item: m})
 	return e
@@ -153,6 +180,9 @@ func query(ctx context.Context, a *App, pk string) ([]map[string]types.Attribute
 	return r.Items, nil
 }
 func login(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) (events.APIGatewayV2HTTPResponse, error) {
+	if wantsRefresh(a, req) && refreshOrigin(a, req) == "" {
+		return refreshForbidden()
+	}
 	var in struct {
 		Login    string `json:"login"`
 		Password string `json:"password"`
@@ -180,18 +210,21 @@ func login(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) (eve
 	}
 	if passwordHashNeedsUpgrade(u.PasswordHash) {
 		if upgraded, err := protectPassword(in.Password); err == nil {
-			_, _ = a.DDB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+			_, updateErr := a.DDB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
 				TableName:                 &a.Table,
 				Key:                       map[string]types.AttributeValue{"pk": &types.AttributeValueMemberS{Value: "USER#" + u.ID}, "sk": &types.AttributeValueMemberS{Value: "IDENTITY"}},
 				UpdateExpression:          aws.String("SET passwordHash = :newHash"),
 				ConditionExpression:       aws.String("passwordHash = :oldHash"),
 				ExpressionAttributeValues: map[string]types.AttributeValue{":newHash": &types.AttributeValueMemberS{Value: upgraded}, ":oldHash": &types.AttributeValueMemberS{Value: u.PasswordHash}},
 			})
+			if updateErr == nil {
+				u.PasswordHash = upgraded
+			}
 		}
 	}
 	// Con un segundo factor pendiente no se emite sesión ni se reinicia el contador de fallas:
 	// reiniciarlo con solo acertar la clave permitiría adivinar el código sin límite.
-	step, err := beginMFAStep(ctx, a, u)
+	step, err := beginMFAStep(ctx, a, req, u)
 	if err != nil {
 		return fail(500, "INTERNAL_ERROR", "No fue posible iniciar la sesión")
 	}
@@ -199,15 +232,15 @@ func login(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) (eve
 		return response(200, step)
 	}
 	clearAuthFailures(ctx, a, u.ID)
-	session, err := sessionData(ctx, a, u)
-	if err != nil {
-		return fail(500, "INTERNAL_ERROR", "No fue posible iniciar la sesión")
-	}
-	return response(200, session)
+	return openIdentitySession(ctx, a, req, u, nil, "")
 }
 
 // sessionData arma la respuesta de una sesión abierta: token firmado, usuario y permisos efectivos.
 func sessionData(ctx context.Context, a *App, u domain.User) (map[string]any, error) {
+	return sessionDataWithPermissions(ctx, a, u, profilePermissions)
+}
+
+func sessionDataWithPermissions(ctx context.Context, a *App, u domain.User, load func(context.Context, *App, string) ([]permissionView, error)) (map[string]any, error) {
 	type permissionsResult struct {
 		permissions []permissionView
 		err         error
@@ -218,7 +251,7 @@ func sessionData(ctx context.Context, a *App, u domain.User) (map[string]any, er
 		err   error
 	}, 1)
 	go func() {
-		permissions, err := profilePermissions(ctx, a, u.ProfileCode)
+		permissions, err := load(ctx, a, u.ProfileCode)
 		permissionsCh <- permissionsResult{permissions: permissions, err: err}
 	}()
 	go func() {
@@ -310,35 +343,78 @@ func containsAllowance(allowances []string, expected string) bool {
 }
 
 func profilePermissions(ctx context.Context, a *App, code string) ([]permissionView, error) {
-	items, e := queryPrefix(ctx, a, profilePermissionsPK, "PFL#"+code+"#"+appPK+"#LV1#")
-	if e != nil {
-		return nil, e
+	return loadProfilePermissions(ctx, a, code, nil)
+}
+
+func loadProfilePermissions(ctx context.Context, a *App, code string, snapshots *[]types.TransactWriteItem) ([]permissionView, error) {
+	read := func(pk, prefix string) ([]map[string]types.AttributeValue, error) {
+		if snapshots != nil {
+			return readRefreshPermissionRows(ctx, a, pk, prefix)
+		}
+		if prefix != "" {
+			return queryPrefix(ctx, a, pk, prefix)
+		}
+		return query(ctx, a, pk)
+	}
+	permissionPK := profilePermissionsPK
+	items, err := read(permissionPK, "PFL#"+code+"#"+appPK+"#LV1#")
+	if err != nil {
+		return nil, err
 	}
 	if len(items) == 0 {
-		items, e = query(ctx, a, "PROFILE#"+code)
-		if e != nil {
-			return nil, e
+		permissionPK = "PROFILE#" + code
+		items, err = read(permissionPK, "")
+		if err != nil {
+			return nil, err
 		}
 	}
-	modules, e := listModuleRecords(ctx, a)
-	if e != nil {
-		return nil, e
+	moduleItems, err := read(appPK, "")
+	if err != nil {
+		return nil, err
+	}
+	var modules []domain.Module
+	if err := attributevalue.UnmarshalListOfMaps(moduleItems, &modules); err != nil {
+		return nil, err
 	}
 	out := []permissionView{}
+	checkedModules := make(map[int]bool)
 	for _, it := range items {
+		if snapshots != nil {
+			if err := appendPermissionSnapshot(a, snapshots, permissionPK, it, "moduleCode", "allowances"); err != nil {
+				return nil, err
+			}
+		}
 		var p domain.Permission
 		if attributevalue.UnmarshalMap(it, &p) != nil {
 			continue
 		}
-		for _, m := range modules {
-			if m.Code == p.ModuleCode && m.Active {
+		for i, m := range modules {
+			if m.Code != p.ModuleCode {
+				continue
+			}
+			if snapshots != nil && !checkedModules[i] {
+				if err := appendPermissionSnapshot(a, snapshots, appPK, moduleItems[i], refreshModuleFields...); err != nil {
+					return nil, err
+				}
+				checkedModules[i] = true
+			}
+			if m.Active {
 				out = append(out, permissionView{m, p.Allowances})
 				break
 			}
 		}
 		if len(modules) == 0 {
 			var m domain.Module
-			if get(ctx, a, "MODULES", "MODULE#"+p.ModuleCode, &m) == nil && m.Active {
+			sk := "MODULE#" + p.ModuleCode
+			if snapshots == nil {
+				err = get(ctx, a, "MODULES", sk, &m)
+			} else {
+				err = readRefreshLegacyModule(ctx, a, snapshots, sk, &m)
+				if err != nil && !errors.Is(err, errIdentityItemMissing) {
+					return nil, err
+				}
+			}
+			if err == nil && m.Active {
 				out = append(out, permissionView{m, p.Allowances})
 			}
 		}
@@ -346,6 +422,7 @@ func profilePermissions(ctx context.Context, a *App, code string) ([]permissionV
 	sort.Slice(out, func(i, j int) bool { return out[i].Module.Order < out[j].Module.Order })
 	return out, nil
 }
+
 func permissions(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) (events.APIGatewayV2HTTPResponse, error) {
 	id, e := lambdautil.UserIDFromContext(req)
 	if e != nil {
@@ -395,6 +472,10 @@ func listPartition(ctx context.Context, a *App, pk string, kind any) (events.API
 	}
 }
 func saveUser(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) (events.APIGatewayV2HTTPResponse, error) {
+	return saveUserWithSnapshot(ctx, a, req, nil, domain.User{})
+}
+
+func saveUserWithSnapshot(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest, item map[string]types.AttributeValue, existing domain.User) (events.APIGatewayV2HTTPResponse, error) {
 	var in struct {
 		ID, Name, Email, RUT, Password, ProfileCode string
 		Active                                      *bool
@@ -402,11 +483,17 @@ func saveUser(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) (
 	if json.Unmarshal([]byte(req.Body), &in) != nil || in.Name == "" || !strings.Contains(in.Email, "@") || in.RUT == "" || !codeRE.MatchString(in.ProfileCode) {
 		return fail(400, "VALIDATION_ERROR", "Datos de usuario inválidos")
 	}
-	var existing domain.User
-	if in.ID != "" {
-		_ = get(ctx, a, "USER#"+in.ID, "IDENTITY", &existing)
-	} else {
+	if in.ID == "" {
 		in.ID = fmt.Sprintf("%d", time.Now().UnixMilli())
+	} else if item == nil {
+		var err error
+		item, err = getIdentityItem(ctx, a, "USER#"+in.ID, "IDENTITY")
+		if err == nil {
+			err = attributevalue.UnmarshalMap(item, &existing)
+		}
+		if err != nil && !errors.Is(err, errIdentityItemMissing) {
+			return fail(500, "INTERNAL_ERROR", "No fue posible guardar")
+		}
 	}
 	hash := existing.PasswordHash
 	if in.Password != "" {
@@ -426,27 +513,72 @@ func saveUser(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) (
 	if in.Active != nil {
 		active = *in.Active
 	}
-	u := domain.User{PK: "USER#" + in.ID, SK: "IDENTITY", MFA: existing.MFA, PasskeyCount: existing.PasskeyCount, ID: in.ID, Name: strings.TrimSpace(in.Name), Email: strings.ToLower(strings.TrimSpace(in.Email)), RUT: strings.TrimSpace(in.RUT), PasswordHash: hash, ProfileCode: in.ProfileCode, Active: active, CreatedAt: time.Now().UTC().Format(time.RFC3339)}
-	if existing.ID != "" {
-		if existing.Email != u.Email {
-			_ = deleteItem(ctx, a, "LOGIN#"+domain.NormalizeLogin(existing.Email), "IDENTITY")
-		}
-		if existing.RUT != u.RUT {
-			_ = deleteItem(ctx, a, "LOGIN#"+domain.NormalizeLogin(existing.RUT), "IDENTITY")
-		}
-		if existing.Email != u.Email || existing.ProfileCode != u.ProfileCode {
-			_ = deleteItem(ctx, a, userProfilesPK, "UPL#USR#"+existing.Email+"#"+appPK+"#PFL#"+existing.ProfileCode)
-		}
+	createdAt := existing.CreatedAt
+	if item == nil {
+		createdAt = time.Now().UTC().Format(time.RFC3339)
 	}
-	if e := put(ctx, a, u); e != nil {
+	u := domain.User{PK: "USER#" + in.ID, SK: "IDENTITY", ID: in.ID, Name: strings.TrimSpace(in.Name), Email: strings.ToLower(strings.TrimSpace(in.Email)), RUT: strings.TrimSpace(in.RUT), PasswordHash: hash, ProfileCode: in.ProfileCode, Active: active, CreatedAt: createdAt}
+	if err := writeUserAssignment(ctx, a, item, existing, u, in.Password != ""); err != nil {
+		if errors.Is(err, errIdentityItemMissing) {
+			return fail(400, "VALIDATION_ERROR", "El perfil no existe")
+		}
 		return fail(500, "INTERNAL_ERROR", "No fue posible guardar")
 	}
-	if e := put(ctx, a, domain.LoginAlias{PK: "LOGIN#" + domain.NormalizeLogin(u.Email), SK: "IDENTITY", UserID: u.ID}); e != nil {
-		return fail(500, "INTERNAL_ERROR", "No fue posible guardar el acceso por correo")
+	return response(200, u)
+}
+
+func userAssignmentKey(u domain.User) string {
+	return "UPL#USR#" + u.Email + "#" + appPK + "#PFL#" + u.ProfileCode
+}
+
+func writeUserAssignment(ctx context.Context, a *App, item map[string]types.AttributeValue, existing, u domain.User, changePassword bool) error {
+	pk, sk := profilePermissionsPK, "PFL#"+u.ProfileCode+"#METADATA"
+	_, err := getIdentityItem(ctx, a, pk, sk)
+	if errors.Is(err, errIdentityItemMissing) {
+		pk, sk = "PROFILES", "PROFILE#"+u.ProfileCode
+		_, err = getIdentityItem(ctx, a, pk, sk)
 	}
-	if e := put(ctx, a, domain.LoginAlias{PK: "LOGIN#" + domain.NormalizeLogin(u.RUT), SK: "IDENTITY", UserID: u.ID}); e != nil {
-		return fail(500, "INTERNAL_ERROR", "No fue posible guardar el acceso por RUT")
+	if err != nil {
+		return err
 	}
+	writes := []types.TransactWriteItem{
+		{ConditionCheck: &types.ConditionCheck{
+			TableName: &a.Table, Key: identityKey(pk, sk), ConditionExpression: aws.String("attribute_exists(pk)"),
+		}},
+		{Update: permissionRevisionUpdate(a)},
+	}
+
+	identity, err := attributevalue.MarshalMap(u)
+	if err != nil {
+		return err
+	}
+	if item == nil {
+		writes = append(writes, types.TransactWriteItem{Put: &types.Put{
+			TableName: &a.Table, Item: identity, ConditionExpression: aws.String("attribute_not_exists(pk)"),
+		}})
+	} else {
+		fields := []string{"id", "name", "email", "rut", "profileCode", "active"}
+		if changePassword {
+			fields = append(fields, "passwordHash")
+		}
+		check := refreshSnapshot(a, u.PK, u.SK, item, fields...).ConditionCheck
+		values := check.ExpressionAttributeValues
+		if values == nil {
+			values = make(map[string]types.AttributeValue)
+		}
+		sets := make([]string, 0, len(fields))
+		for i, field := range fields {
+			value := fmt.Sprintf(":new%d", i)
+			values[value] = identity[field]
+			sets = append(sets, fmt.Sprintf("#f%d = %s", i, value))
+		}
+		writes = append(writes, types.TransactWriteItem{Update: &types.Update{
+			TableName: &a.Table, Key: check.Key, ConditionExpression: check.ConditionExpression,
+			ExpressionAttributeNames: check.ExpressionAttributeNames, ExpressionAttributeValues: values,
+			UpdateExpression: aws.String("SET " + strings.Join(sets, ", ")),
+		}})
+	}
+
 	projection := u
 	projection.PK = "USERS"
 	projection.SK = "USER#" + u.ID
@@ -457,15 +589,46 @@ func saveUser(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) (
 	projection.FailedLogins = 0
 	projection.FailedLoginsAt = 0
 	projection.LockedUntil = 0
-	if e := put(ctx, a, projection); e != nil {
-		return fail(500, "INTERNAL_ERROR", "No fue posible guardar la proyección de usuario")
+	assignment := map[string]any{
+		"pk": userProfilesPK, "sk": userAssignmentKey(u), "id": u.ProfileCode, "email": u.Email,
+		"documentId": u.RUT, "profileCode": u.ProfileCode,
+		"assignedAt": time.Now().UTC().Format(time.RFC3339), "isActive": u.Active,
 	}
-	// Proyección Axity: una asignación por usuario y aplicación, consultable por PK.
-	if e := put(ctx, a, map[string]any{"pk": userProfilesPK, "sk": "UPL#USR#" + u.Email + "#" + appPK + "#PFL#" + u.ProfileCode, "id": u.ProfileCode, "email": u.Email, "documentId": u.RUT, "profileCode": u.ProfileCode, "assignedAt": time.Now().UTC().Format(time.RFC3339), "isActive": u.Active}); e != nil {
-		return fail(500, "INTERNAL_ERROR", "No fue posible asignar el perfil")
+	rows := []any{projection, assignment}
+	email, rut := domain.NormalizeLogin(u.Email), domain.NormalizeLogin(u.RUT)
+	rows = append(rows, domain.LoginAlias{PK: "LOGIN#" + email, SK: "IDENTITY", UserID: u.ID})
+	if rut != email {
+		rows = append(rows, domain.LoginAlias{PK: "LOGIN#" + rut, SK: "IDENTITY", UserID: u.ID})
 	}
-	return response(200, u)
+	for _, row := range rows {
+		item, err := attributevalue.MarshalMap(row)
+		if err != nil {
+			return err
+		}
+		writes = append(writes, types.TransactWriteItem{Put: &types.Put{TableName: &a.Table, Item: item}})
+	}
+	remove := func(pk, sk string) {
+		writes = append(writes, types.TransactWriteItem{Delete: &types.Delete{TableName: &a.Table, Key: identityKey(pk, sk)}})
+	}
+	if item != nil {
+		oldEmail, oldRUT := domain.NormalizeLogin(existing.Email), domain.NormalizeLogin(existing.RUT)
+		if oldEmail != email && oldEmail != rut {
+			remove("LOGIN#"+oldEmail, "IDENTITY")
+		}
+		if oldRUT != oldEmail && oldRUT != email && oldRUT != rut {
+			remove("LOGIN#"+oldRUT, "IDENTITY")
+		}
+		if userAssignmentKey(existing) != userAssignmentKey(u) {
+			remove(userProfilesPK, userAssignmentKey(existing))
+		}
+	}
+	_, err = a.DDB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: writes})
+	if transactionConditionFailedAt(err, 0) {
+		return errIdentityItemMissing
+	}
+	return err
 }
+
 func saveProfile(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) (events.APIGatewayV2HTTPResponse, error) {
 	var p domain.Profile
 	if json.Unmarshal([]byte(req.Body), &p) != nil || !codeRE.MatchString(p.Code) || p.Title == "" {

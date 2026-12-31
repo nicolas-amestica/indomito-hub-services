@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"net/http"
 	"strings"
 	"time"
 
@@ -30,9 +31,13 @@ func invalidMFACode() (events.APIGatewayV2HTTPResponse, error) {
 
 // beginMFAStep decide qué sigue tras validar la clave de un usuario. Devuelve el cuerpo de respuesta
 // cuando falta un paso MFA, o nil cuando la cuenta puede abrir sesión de inmediato.
-func beginMFAStep(ctx context.Context, a *App, u domain.User) (map[string]any, error) {
+func beginMFAStep(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest, u domain.User) (map[string]any, error) {
+	proof := ""
+	if wantsRefresh(a, req) {
+		proof = refreshPasswordProof(req, u)
+	}
 	if u.HasSecondFactor() {
-		id, err := createChallenge(ctx, a, challengeKindVerify, u.ID, "")
+		id, err := createChallenge(ctx, a, challengeKindVerify, u.ID, "", proof)
 		if err != nil {
 			return nil, err
 		}
@@ -61,7 +66,7 @@ func beginMFAStep(ctx context.Context, a *App, u domain.User) (map[string]any, e
 	if err != nil {
 		return nil, err
 	}
-	id, err := createChallenge(ctx, a, challengeKindSetup, u.ID, sealed)
+	id, err := createChallenge(ctx, a, challengeKindSetup, u.ID, sealed, proof)
 	if err != nil {
 		return nil, err
 	}
@@ -70,6 +75,9 @@ func beginMFAStep(ctx context.Context, a *App, u domain.User) (map[string]any, e
 
 // verifyMFA completa el inicio de sesión con el código TOTP, un código de recuperación o la activación forzada.
 func verifyMFA(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) (events.APIGatewayV2HTTPResponse, error) {
+	if wantsRefresh(a, req) && refreshOrigin(a, req) == "" {
+		return refreshForbidden()
+	}
 	var in struct {
 		ChallengeID  string          `json:"challengeId"`
 		Code         string          `json:"code"`
@@ -90,10 +98,13 @@ func verifyMFA(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) 
 		return expired()
 	}
 	if ch.Kind == passwordlessChallenge {
-		return finishPasswordless(ctx, a, in.ChallengeID, ch, in.Passkey)
+		return finishPasswordless(ctx, a, req, in.ChallengeID, ch, in.Passkey)
 	}
 	var u domain.User
 	if get(ctx, a, "USER#"+ch.UserID, "IDENTITY", &u) != nil || !u.Active {
+		return expired()
+	}
+	if wantsRefresh(a, req) && ch.PasswordProof != refreshPasswordProof(req, u) {
 		return expired()
 	}
 	u = pruneStaleAuthState(ctx, a, u, time.Now())
@@ -115,10 +126,14 @@ func verifyMFA(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) 
 			return fail(500, "INTERNAL_ERROR", "No fue posible validar el código")
 		}
 	}
+	var passkey string
 	switch ch.Kind {
 	case challengeKindVerify:
 		if len(in.Passkey) > 0 {
-			if u.PasskeyCount == 0 || !verifyPasskeyAssertion(ctx, a, u, ch, in.Passkey) {
+			if u.PasskeyCount > 0 {
+				passkey = verifyPasskeyAssertion(ctx, a, u, ch, in.Passkey)
+			}
+			if passkey == "" {
 				return mfaFailure(ctx, a, u.ID)
 			}
 			break
@@ -160,7 +175,18 @@ func verifyMFA(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) 
 			return fail(500, "INTERNAL_ERROR", "No fue posible activar la verificación")
 		}
 		sealed, err := sealSecret(key, secret, totpAAD(u.ID))
-		if err != nil || activateTOTP(ctx, a, u.ID, sealed, step, hashes) != nil {
+		if err != nil {
+			return fail(500, "INTERNAL_ERROR", "No fue posible activar la verificación")
+		}
+		if wantsRefresh(a, req) {
+			if err := completeLoginTOTPSetup(ctx, a, ch, u, sealed, step, hashes); err != nil {
+				if refreshConditionFailed(err) {
+					return expired()
+				}
+				return fail(500, "INTERNAL_ERROR", "No fue posible activar la verificación")
+			}
+			u.MFA = &domain.UserMFA{TOTP: &domain.TOTPFactor{SecretEnc: sealed}}
+		} else if activateTOTP(ctx, a, u.ID, sealed, step, hashes) != nil {
 			return fail(500, "INTERNAL_ERROR", "No fue posible activar la verificación")
 		}
 		data["recoveryCodes"] = codes
@@ -168,16 +194,23 @@ func verifyMFA(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) 
 	default:
 		return expired()
 	}
-	deleteChallenge(ctx, a, in.ChallengeID)
+	if ch.Kind != challengeKindSetup && wantsRefresh(a, req) {
+		if err := consumeRefreshChallenge(ctx, a, in.ChallengeID, ch); err != nil {
+			return refreshWriteError(err)
+		}
+	} else if !wantsRefresh(a, req) {
+		deleteChallenge(ctx, a, in.ChallengeID)
+	}
 	clearAuthFailures(ctx, a, u.ID)
-	session, err := sessionData(ctx, a, u)
-	if err != nil {
-		return fail(500, "INTERNAL_ERROR", "No fue posible iniciar la sesión")
+	res, err := openIdentitySession(ctx, a, req, u, data, passkey)
+	if ch.Kind == challengeKindSetup && wantsRefresh(a, req) && (err != nil || res.StatusCode != http.StatusOK) {
+		// El alta ya es irreversible y solo esta respuesta puede entregar los códigos.
+		// El cliente conserva los códigos y vuelve a iniciar sesión con el factor activo.
+		data["step"] = "mfa-enrolled"
+		res, err = response(http.StatusOK, data)
+		res.Headers["cache-control"] = "no-store"
 	}
-	for k, v := range data {
-		session[k] = v
-	}
-	return response(200, session)
+	return res, err
 }
 
 // credentialsProvided cuenta cuántos tipos de credencial llegaron; debe ser exactamente uno.

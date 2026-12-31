@@ -121,6 +121,42 @@ func activateTOTP(ctx context.Context, a *App, userID, sealed string, step int64
 	return err
 }
 
+// completeLoginTOTPSetup consume el desafío y registra el factor con sus códigos en un solo commit.
+func completeLoginTOTPSetup(ctx context.Context, a *App, ch mfaChallenge, u domain.User, sealed string, step int64, hashes []string) error {
+	value, err := attributevalue.Marshal(domain.UserMFA{
+		TOTP:           &domain.TOTPFactor{SecretEnc: sealed, EnrolledAt: time.Now().UTC().Format(time.RFC3339), LastStep: step},
+		RecoveryHashes: hashes,
+	})
+	if err != nil {
+		return err
+	}
+	_, err = a.DDB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{
+		{Delete: &types.Delete{
+			TableName: &a.Table, Key: identityKey(ch.PK, ch.SK),
+			ConditionExpression: aws.String("kind = :kind AND userId = :user AND secretEnc = :secret AND expiresAt > :now"),
+			ExpressionAttributeValues: map[string]types.AttributeValue{
+				":kind":   &types.AttributeValueMemberS{Value: challengeKindSetup},
+				":user":   &types.AttributeValueMemberS{Value: u.ID},
+				":secret": &types.AttributeValueMemberS{Value: ch.SecretEnc},
+				":now":    numberValue(time.Now().Unix()),
+			},
+		}},
+		{Update: &types.Update{
+			TableName: &a.Table, Key: userKey(u.ID),
+			UpdateExpression:         aws.String("SET #m = :mfa"),
+			ConditionExpression:      aws.String("active = :active AND passwordHash = :password AND (attribute_not_exists(#m.#t.#s) OR #m.#t.#s = :empty)"),
+			ExpressionAttributeNames: map[string]string{"#m": "mfa", "#t": "totp", "#s": "secretEnc"},
+			ExpressionAttributeValues: map[string]types.AttributeValue{
+				":mfa":      value,
+				":active":   &types.AttributeValueMemberBOOL{Value: true},
+				":password": &types.AttributeValueMemberS{Value: u.PasswordHash},
+				":empty":    &types.AttributeValueMemberS{Value: ""},
+			},
+		}},
+	}})
+	return err
+}
+
 // removeMFA elimina todos los factores y el bloqueo de la cuenta.
 func removeMFA(ctx context.Context, a *App, userID string) error {
 	_, err := a.DDB.UpdateItem(ctx, &dynamodb.UpdateItemInput{

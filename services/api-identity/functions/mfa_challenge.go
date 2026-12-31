@@ -28,11 +28,13 @@ const (
 // mfaChallenge es el estado entre la clave correcta y el código MFA. Solo se guarda el hash del
 // identificador, de modo que leer la tabla no permite completar un inicio de sesión.
 type mfaChallenge struct {
-	PK        string `dynamodbav:"pk"`
-	SK        string `dynamodbav:"sk"`
-	UserID    string `dynamodbav:"userId"`
-	Kind      string `dynamodbav:"kind"`
-	SecretEnc string `dynamodbav:"secretEnc,omitempty"`
+	PK            string `dynamodbav:"pk"`
+	SK            string `dynamodbav:"sk"`
+	UserID        string `dynamodbav:"userId"`
+	RefreshOrigin string `dynamodbav:"refreshOrigin,omitempty"`
+	PasswordProof string `dynamodbav:"passwordProof,omitempty"`
+	Kind          string `dynamodbav:"kind"`
+	SecretEnc     string `dynamodbav:"secretEnc,omitempty"`
 	// Session es el estado de la ceremonia WebAuthn en curso (JSON de webauthn.SessionData).
 	Session   string `dynamodbav:"session,omitempty"`
 	Attempts  int    `dynamodbav:"attempts"`
@@ -54,12 +56,12 @@ func challengePK(id string) string {
 	return "AUTH_CHALLENGE#" + hex.EncodeToString(sum[:])
 }
 
-func createChallenge(ctx context.Context, a *App, kind, userID, secretEnc string) (string, error) {
+func createChallenge(ctx context.Context, a *App, kind, userID, secretEnc, passwordProof string) (string, error) {
 	id, err := newChallengeID()
 	if err != nil {
 		return "", err
 	}
-	err = put(ctx, a, mfaChallenge{PK: challengePK(id), SK: "MFA", UserID: userID, Kind: kind, SecretEnc: secretEnc, ExpiresAt: time.Now().Add(challengeLifetime).Unix()})
+	err = put(ctx, a, mfaChallenge{PK: challengePK(id), SK: "MFA", UserID: userID, Kind: kind, SecretEnc: secretEnc, PasswordProof: passwordProof, ExpiresAt: time.Now().Add(challengeLifetime).Unix()})
 	return id, err
 }
 
@@ -108,4 +110,18 @@ func bumpChallengeAttempts(ctx context.Context, a *App, id string) bool {
 
 func deleteChallenge(ctx context.Context, a *App, id string) {
 	_ = deleteItem(ctx, a, challengePK(id), "MFA")
+}
+
+// consumeRefreshChallenge exige que un solo intento completado obtenga renovación.
+func consumeRefreshChallenge(ctx context.Context, a *App, id string, ch mfaChallenge) error {
+	_, err := a.DDB.DeleteItem(ctx, &dynamodb.DeleteItemInput{
+		TableName:           &a.Table,
+		Key:                 map[string]types.AttributeValue{"pk": &types.AttributeValueMemberS{Value: challengePK(id)}, "sk": &types.AttributeValueMemberS{Value: "MFA"}},
+		ConditionExpression: aws.String("passwordProof = :proof AND expiresAt > :now"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":proof": &types.AttributeValueMemberS{Value: ch.PasswordProof},
+			":now":   numberValue(time.Now().Unix()),
+		},
+	})
+	return err
 }

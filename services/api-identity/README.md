@@ -83,3 +83,97 @@ MFA_DYNAMODB_LOCAL_ENDPOINT=http://127.0.0.1:18000 go test ./... -race -run 'MFA
 # Servidor HTTP real para pruebas de punta a punta con un navegador (autenticador virtual de Chrome):
 MFA_DYNAMODB_LOCAL_ENDPOINT=http://127.0.0.1:18000 E2E_ORIGIN=http://localhost:4397 go test -count=1 -tags e2e -run TestE2EServer ./functions
 ```
+
+### Contrato de renovación para Hub (IH-18)
+
+Identity reconoce este contrato únicamente con `IDENTITY_REFRESH_ENABLED=true`. Para optar por la renovación, Hub envía `X-Identity-Refresh: 1` en el inicio y la verificación final del ingreso, incluyendo el inicio de una ceremonia passkey sin contraseña. El navegador debe enviar credenciales. El origen HTTPS debe coincidir exactamente con una entrada de `PASSKEY_ORIGINS`. El desafío de MFA sigue sin entregar sesión mientras haya un factor pendiente.
+
+| Operación | Solicitud | Respuesta |
+| --- | --- | --- |
+| Ingreso completo con renovación | Flujo de ingreso existente con el encabezado de opt-in | `200` con el mismo `data` de Identity más `data.csrfToken`, `Set-Cookie` y `Cache-Control: no-store` |
+| Alta TOTP confirmada con apertura de refresh fallida | Verificación final del alta con opt-in | `200` con `data.step: "mfa-enrolled"`, `data.recoveryCodes` y `Cache-Control: no-store`. Hub debe mostrar los códigos y solicitar un nuevo ingreso. La respuesta no incluye JWT, CSRF ni cookie. |
+| Renovar | `POST /auth/sesion/renovacion`, cookie vigente y `X-CSRF-Token` con el valor de la última respuesta | `200` con un JWT, los datos de sesión habituales y un par cookie/CSRF nuevo |
+| Revocar | `POST /auth/sesion/revocacion`, con la misma autenticación de la renovación | `204` sin cuerpo y con borrado de la cookie |
+
+`401 REFRESH_INVALID` indica que la sesión debe iniciarse de nuevo. `403 REFRESH_FORBIDDEN` indica que la solicitud incumple el control de origen o CSRF. `503 REFRESH_UNAVAILABLE` indica que Identity no pudo completar la operación. Las respuestas de renovación y revocación usan `Cache-Control: no-store`. La reutilización de un par consumido y auténtico devuelve `401` y revoca toda su familia de refresh. La respuesta de rechazo no incluye una cookie sucesora. Las demás familias conservan su sesión. Hub debe serializar la renovación y el cierre de sesión, y conservar el CSRF que corresponde a la cookie vigente. Ante un conflicto de escritura, Identity vuelve a leer con consistencia fuerte el marcador del par presentado durante un intervalo breve. Si confirma el consumo y el CSRF coincide, elimina la familia y devuelve `401`. Ante un conflicto en ese borrado, vuelve a leer la sesión con consistencia fuerte y reintenta hasta tres veces si la misma familia sigue vigente. Si el conflicto persiste, devuelve `503`. Si no encuentra el marcador en el intervalo de reconciliación, devuelve `503` y conserva la sesión.
+
+La cookie `__Secure-identity-refresh` es host-only y usa `Secure`, `HttpOnly`, `SameSite=None` y `Path=/auth/sesion`. Tiene un máximo absoluto de 24 horas desde el ingreso. La tabla de usuarios guarda hashes de las credenciales de renovación y marcadores de pares consumidos con el mismo TTL `expiresAt`. La operación que crea o rota la sesión comprueba en su transacción el estado de la cuenta, el perfil y, cuando corresponde, la llave usada durante el ingreso. Identity lee todas las páginas de permisos y módulos con consistencia fuerte. La transacción comprueba las filas relevantes al perfil y la revisión de permisos, que los escritores de Identity y los scripts IAM incrementan en la misma transacción que modifica el catálogo. Si las comprobaciones superan las 100 operaciones, una revisión positiva permite cubrir las filas canónicas. Las filas legacy conservan sus condiciones individuales. Si falta una revisión válida o las condiciones restantes todavía exceden el límite, el ingreso con renovación y la renovación responden `503 REFRESH_UNAVAILABLE` con `Cache-Control: no-store`, sin cookie ni token. Todo escritor del catálogo canónico debe mantener la revisión en la misma transacción que la escritura, incluidas las inserciones que desplazan datos legacy. Identity prepara la respuesta antes del commit y, tras confirmarlo, devuelve la cookie y el CSRF sucesores sin más lecturas. Si falla una lectura previa o una condición de la transacción, esa operación no consume el par vigente. La revocación elimina la sesión de renovación. Los JWT ya emitidos conservan su vencimiento de 8 horas y su validación actual por el Authorizer.
+
+La activación requiere autorización del operador para configurar las dos rutas en HTTP API v2, habilitar el parámetro de configuración de Identity por el mecanismo aprobado y permitir CORS con credenciales solo para el origen del Hub y los encabezados `X-Identity-Refresh` y `X-CSRF-Token`. La configuración de Gateway debe transportar `cookies` del evento v2. La entrega de Hub debe confirmar en navegador el transporte de la cookie con el dominio efectivo de la API.
+
+Con DynamoDB Local disponible:
+
+```sh
+MFA_DYNAMODB_LOCAL_ENDPOINT=http://127.0.0.1:18000 go test -race ./services/api-identity/functions
+go test -race ./services/api-payment/...
+```
+
+La configuración de Services concede `dynamodb:ConditionCheckItem` sobre `UsuariosTableArn` a login, verificación MFA y guardado de usuarios mediante POST, PUT y PATCH. La verificación MFA también finaliza passkey. La futura función de renovación necesita el mismo permiso sobre esa tabla al registrarse.
+
+Desde la raíz, con las dependencias Node instaladas, esta comprobación ejecuta el generador de Serverless localmente y sigue la referencia al rol de cada función. Valida el ARN exacto de Usuarios y la ausencia del permiso en el rol compartido y en los demás roles, para ambos ambientes.
+
+```sh
+for stage in dev prd; do
+  STAGE="$stage" node --import tsx - <<'JS' || exit 1
+const assert = require("node:assert/strict");
+const config = require("./services/api-identity/serverless.ts");
+const action = "dynamodb:ConditionCheckItem";
+const table = '${cf:indomito-hub-infra-ddb-' + process.env.STAGE + '.UsuariosTableArn}';
+const expectedRoutes = new Map([
+  ["fn-login-v1", ["POST", "/auth/login"]],
+  ["fn-verificar-mfa-v1", ["POST", "/auth/mfa/verificar"]],
+  ["fn-guardar-usuario-v1", ["POST", "/iam/usuarios"]],
+  ["fn-actualizar-usuario-v1", ["PUT", "/iam/usuarios/{id}"]],
+  ["fn-cambiar-estado-usuario-v1", ["PATCH", "/iam/usuarios/{id}"]],
+]);
+const conditionChecks = (statements) => statements.filter(
+  ({ Action }) => [Action].flat().includes(action),
+);
+assert.deepEqual(conditionChecks(config.provider.iam?.role?.statements ?? []), []);
+for (const [name, [method, path]] of expectedRoutes) {
+  const { role, events } = config.functions[name];
+  assert.equal(config.resources.Resources[role].Type, "AWS::IAM::Role");
+  assert.equal(events.length, 1);
+  const { httpApi } = events[0];
+  assert.equal(httpApi.method, method);
+  assert.equal(httpApi.path, path);
+  assert.equal(httpApi.authorizer?.type, path.startsWith("/iam/") ? "request" : undefined);
+}
+const conditionCheckRoles = [...expectedRoutes.keys()].map((name) => config.functions[name].role);
+assert.equal(new Set(conditionCheckRoles).size, expectedRoutes.size);
+for (const [name, { role, events }] of Object.entries(config.functions)) {
+  assert.equal(conditionCheckRoles.includes(role), expectedRoutes.has(name), name);
+  assert.ok(events.every(({ httpApi }) => !httpApi?.path.startsWith("/auth/sesion/")), name);
+}
+for (const [role, resource] of Object.entries(config.resources.Resources)) {
+  if (resource.Type !== "AWS::IAM::Role") continue;
+  const statements = resource.Properties.Policies.flatMap(
+    ({ PolicyDocument }) => PolicyDocument.Statement,
+  );
+  assert.deepEqual(conditionChecks(statements), conditionCheckRoles.includes(role)
+    ? [{ Effect: "Allow", Action: [action], Resource: table }]
+    : [], role);
+}
+console.log(`OK Identity ${process.env.STAGE} · IAM por función y rutas HTTP`);
+JS
+done
+```
+
+Los scripts de Services para Analítica, contratos, gestión de contrato, factura electrónica, Inbox, agenda de videollamadas, anfitriones, acceso maestro y catálogo IAM incrementan `IAM#REVISION / PERMISSIONS` en la misma transacción que sus escrituras en Usuarios. La revisión es un contador de cambios y puede avanzar con una reejecución que vuelva a escribir los mismos permisos. El script de agenda consulta el módulo y el permiso de ADMIN en una sola lectura transaccional. Si coinciden los campos funcionales, el permiso y los endpoints requeridos, termina sin escribir. Si hay cambios, conserva los endpoints adicionales y condiciona la escritura y el incremento de la revisión al estado funcional que leyó. Los scripts de formularios de contrato y del catálogo de cotización escriben en Catalogos.
+
+`DELETE /iam/perfiles/{codigo}` elimina las filas del perfil canónico y legacy y actualiza la revisión IAM en una sola transacción. Lee la revisión antes de consultar las asignaciones. El guardado de usuarios comprueba la existencia del perfil canónico o legacy, incrementa la misma revisión y guarda la identidad, los accesos y las proyecciones en una transacción. Si el perfil ya fue eliminado, devuelve `400 VALIDATION_ERROR` y conserva el estado previo. Devuelve `200` con `{"data":{"deleted":true}}` al completar el borrado y conserva `409 PROFILE_HAS_USERS` cuando hay usuarios asignados. Un fallo de lectura o escritura, un conflicto de revisión o un perfil con más de 99 filas entre ambos modelos devuelve `500 INTERNAL_ERROR` sin un borrado parcial.
+
+La prueba `TestRefreshIntegrationWithPaymentIAMScript` requiere AWS CLI y un DynamoDB Local en `http://127.0.0.1:<puerto>`. Simula el descubrimiento de la tabla y usa la CLI con credenciales ficticias para ejecutar las transacciones reales. Fuerza la carrera del alta del endpoint y comprueba que se completan los permisos de ADMIN, que el endpoint aparece una sola vez y que la revisión sube una vez por cada mutación confirmada. La prueba del handler de Identity comprueba que la renovación basada en la revisión anterior devuelve `503` y permite reintentar con el mismo par.
+
+Antes de activar, coordinar la migración o retiro de estos escritores directos de Infrastructure:
+
+- `scripts/register-agent-management-iam.sh`
+- `scripts/register-meet-iam-dev.sh`
+- `scripts/register-meeting-hosts-iam-dev.sh`
+
+El mismo requisito transaccional se aplica a cualquier seed, migración o escritura manual que modifique permisos o módulos en Usuarios.
+
+
+Serverless mantiene estas rutas fuera del Gateway compartido. Las pruebas locales verifican el handler y el formato de eventos HTTP API v2 mediante un adaptador de prueba. La activación queda pendiente de verificar en conjunto el preflight con credenciales, el transporte de cookies en el Gateway compartido y los roles por función para las transacciones.
+
+Desde la raíz del repositorio, `go test ./services/api-identity/functions -run 'TestRefreshHTTP|TestIAMScriptCancellation' -count=1` verifica el contrato HTTP local y las respuestas de cancelación de AWS CLI v1 y v2 con un doble que no se conecta a AWS.
