@@ -404,7 +404,7 @@ func passkeyLoginOptions(ctx context.Context, a *App, req events.APIGatewayV2HTT
 		return fail(400, "VALIDATION_ERROR", "Solicitud inválida")
 	}
 	if in.Passwordless && in.ChallengeID == "" {
-		return startPasswordless(ctx, a)
+		return startPasswordless(ctx, a, req)
 	}
 	ch, err := loadChallenge(ctx, a, in.ChallengeID)
 	if err != nil || ch.Kind != challengeKindVerify {
@@ -444,42 +444,42 @@ func passkeyLoginOptions(ctx context.Context, a *App, req events.APIGatewayV2HTT
 }
 
 // verifyPasskeyAssertion valida la firma de una llave durante el inicio de sesión y registra su uso.
-func verifyPasskeyAssertion(ctx context.Context, a *App, u domain.User, ch mfaChallenge, assertion json.RawMessage) bool {
+func verifyPasskeyAssertion(ctx context.Context, a *App, u domain.User, ch mfaChallenge, assertion json.RawMessage) string {
 	if ch.Session == "" {
-		return false
+		return ""
 	}
 	var session webauthn.SessionData
 	if json.Unmarshal([]byte(ch.Session), &session) != nil {
-		return false
+		return ""
 	}
 	wa, err := a.webAuthn()
 	if err != nil {
-		return false
+		return ""
 	}
 	stored, err := loadPasskeys(ctx, a, u.ID)
 	if err != nil {
-		return false
+		return ""
 	}
 	user, err := newWAUser(u, stored)
 	if err != nil {
-		return false
+		return ""
 	}
 	parsed, err := protocol.ParseCredentialRequestResponseBytes(assertion)
 	if err != nil {
-		return false
+		return ""
 	}
 	credential, err := wa.ValidateLogin(user, session, parsed)
 	if err != nil {
 		log.Printf("passkey event=login_rejected userId=%s", u.ID)
-		return false
+		return ""
 	}
 	if credential.Authenticator.CloneWarning {
 		// El contador retrocedió: la llave pudo haberse clonado. Se rechaza y queda registrado.
 		log.Printf("passkey event=clone_warning userId=%s", u.ID)
-		return false
+		return ""
 	}
 	recordPasskeyUse(ctx, a, u.ID, credential)
-	return true
+	return passkeySK(credential.ID)
 }
 
 // recordPasskeyUse actualiza el contador de firmas y la fecha de último uso. Es best-effort.

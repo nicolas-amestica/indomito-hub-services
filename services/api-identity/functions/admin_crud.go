@@ -3,6 +3,8 @@ package functions
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"maps"
 	"net/http"
 	"sort"
 	"strings"
@@ -31,10 +33,11 @@ func pathID(path string) string {
 }
 
 func deleteItem(ctx context.Context, a *App, pk, sk string) error {
-	_, err := a.DDB.DeleteItem(ctx, &dynamodb.DeleteItemInput{
-		TableName: &a.Table,
-		Key:       map[string]types.AttributeValue{"pk": &types.AttributeValueMemberS{Value: pk}, "sk": &types.AttributeValueMemberS{Value: sk}},
-	})
+	key := identityKey(pk, sk)
+	if isPermissionRow(pk) {
+		return writePermissionRow(ctx, a, types.TransactWriteItem{Delete: &types.Delete{TableName: &a.Table, Key: key}})
+	}
+	_, err := a.DDB.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: &a.Table, Key: key})
 	return err
 }
 
@@ -57,7 +60,8 @@ func updateUser(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest)
 		return fail(400, "VALIDATION_ERROR", "Usuario inválido")
 	}
 	var existing domain.User
-	if get(ctx, a, "USER#"+id, "IDENTITY", &existing) != nil {
+	item, err := getIdentityItem(ctx, a, "USER#"+id, "IDENTITY")
+	if err != nil || attributevalue.UnmarshalMap(item, &existing) != nil {
 		return fail(404, "NOT_FOUND", "Usuario no encontrado")
 	}
 	var in struct {
@@ -83,23 +87,43 @@ func updateUser(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest)
 		existing.Active = *in.Active
 	}
 	// Reutiliza la validación y el hashing centralizados del alta.
-	payload, _ := json.Marshal(map[string]any{"id": existing.ID, "name": existing.Name, "email": existing.Email, "rut": existing.RUT, "password": in.Password, "profileCode": existing.ProfileCode, "active": existing.Active})
+	payload, _ := json.Marshal(map[string]any{"id": id, "name": existing.Name, "email": existing.Email, "rut": existing.RUT, "password": in.Password, "profileCode": existing.ProfileCode, "active": existing.Active})
 	req.Body = string(payload)
-	return saveUser(ctx, a, req)
+	return saveUserWithSnapshot(ctx, a, req, item, existing)
 }
 
 func deleteUser(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest) (events.APIGatewayV2HTTPResponse, error) {
 	id := pathID(req.RawPath)
-	var u domain.User
-	if id == "" || get(ctx, a, "USER#"+id, "IDENTITY", &u) != nil {
+	if id == "" {
 		return fail(404, "NOT_FOUND", "Usuario no encontrado")
 	}
-	if err := deleteItem(ctx, a, "USER#"+id, "IDENTITY"); err != nil {
+	pk := "USER#" + id
+	item, err := getIdentityItem(ctx, a, pk, "IDENTITY")
+	var u domain.User
+	if err != nil || attributevalue.UnmarshalMap(item, &u) != nil {
+		return fail(404, "NOT_FOUND", "Usuario no encontrado")
+	}
+	// La identidad y su proyección deben desaparecer juntas para que un
+	// guardado concurrente nunca deje una identidad fuera de la consulta USERS.
+	check := refreshSnapshot(a, pk, "IDENTITY", item, "email", "rut", "profileCode").ConditionCheck
+	writes := []types.TransactWriteItem{{Delete: &types.Delete{
+		TableName: &a.Table, Key: check.Key, ConditionExpression: check.ConditionExpression,
+		ExpressionAttributeNames:  check.ExpressionAttributeNames,
+		ExpressionAttributeValues: check.ExpressionAttributeValues,
+	}}}
+	remove := func(pk, sk string) {
+		writes = append(writes, types.TransactWriteItem{Delete: &types.Delete{TableName: &a.Table, Key: identityKey(pk, sk)}})
+	}
+	remove("USERS", pk)
+	remove(userProfilesPK, userAssignmentKey(u))
+	email, rut := domain.NormalizeLogin(u.Email), domain.NormalizeLogin(u.RUT)
+	remove("LOGIN#"+email, "IDENTITY")
+	if email != rut {
+		remove("LOGIN#"+rut, "IDENTITY")
+	}
+	if _, err := a.DDB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: writes}); err != nil {
 		return fail(500, "INTERNAL_ERROR", "No fue posible eliminar el usuario")
 	}
-	_ = deleteItem(ctx, a, "USERS", "USER#"+id)
-	_ = deleteItem(ctx, a, "LOGIN#"+domain.NormalizeLogin(u.Email), "IDENTITY")
-	_ = deleteItem(ctx, a, "LOGIN#"+domain.NormalizeLogin(u.RUT), "IDENTITY")
 	return response(http.StatusOK, map[string]bool{"deleted": true})
 }
 
@@ -199,21 +223,62 @@ func deleteProfile(ctx context.Context, a *App, req events.APIGatewayV2HTTPReque
 	if !codeRE.MatchString(code) {
 		return fail(400, "VALIDATION_ERROR", "Perfil inválido")
 	}
-	users, _ := query(ctx, a, "USERS")
+	// La revisión debe preceder ambas consultas para detectar asignaciones nuevas.
+	revision, err := getIdentityItem(ctx, a, permissionRevisionPK, permissionRevisionSK)
+	if err != nil && !errors.Is(err, errIdentityItemMissing) {
+		return fail(500, "INTERNAL_ERROR", "No fue posible verificar la revisión del perfil")
+	}
+	users, err := readRefreshPermissionRows(ctx, a, "USERS", "")
 	var all []domain.User
-	_ = attributevalue.UnmarshalListOfMaps(users, &all)
+	if err != nil || attributevalue.UnmarshalListOfMaps(users, &all) != nil {
+		return fail(500, "INTERNAL_ERROR", "No fue posible verificar los usuarios del perfil")
+	}
 	for _, u := range all {
 		if u.ProfileCode == code {
 			return fail(409, "PROFILE_HAS_USERS", "No puedes eliminar un perfil que tiene usuarios asignados")
 		}
 	}
-	permissions, _ := queryPrefix(ctx, a, profilePermissionsPK, "PFL#"+code+"#")
-	for _, item := range permissions {
-		if sk, ok := item["sk"].(*types.AttributeValueMemberS); ok {
-			_ = deleteItem(ctx, a, profilePermissionsPK, sk.Value)
-		}
+	if err := deleteProfileRows(ctx, a, code, revision); err != nil {
+		return fail(500, "INTERNAL_ERROR", "No fue posible eliminar el perfil")
 	}
 	return response(200, map[string]bool{"deleted": true})
+}
+
+func deleteProfileRows(ctx context.Context, a *App, code string, revision map[string]types.AttributeValue) error {
+	rows, err := readRefreshPermissionRows(ctx, a, profilePermissionsPK, "PFL#"+code+"#")
+	if err != nil {
+		return err
+	}
+	legacyKey := identityKey("PROFILES", "PROFILE#"+code)
+	_, legacyErr := getIdentityItem(ctx, a, "PROFILES", "PROFILE#"+code)
+	if legacyErr != nil && !errors.Is(legacyErr, errIdentityItemMissing) {
+		return legacyErr
+	}
+	if len(rows) >= 100 || (len(rows) == 99 && legacyErr == nil) {
+		return errPermissionSnapshotCapacity
+	}
+
+	// La revisión protege el conjunto de filas leído, incluidas inserciones concurrentes.
+	check := refreshSnapshot(a, permissionRevisionPK, permissionRevisionSK, revision, "revision").ConditionCheck
+	update := permissionRevisionUpdate(a)
+	update.ConditionExpression = check.ConditionExpression
+	maps.Copy(update.ExpressionAttributeNames, check.ExpressionAttributeNames)
+	maps.Copy(update.ExpressionAttributeValues, check.ExpressionAttributeValues)
+	writes := []types.TransactWriteItem{{Update: update}}
+	if legacyErr == nil {
+		writes = append(writes, types.TransactWriteItem{Delete: &types.Delete{TableName: &a.Table, Key: legacyKey}})
+	}
+	for _, row := range rows {
+		sk, ok := row["sk"].(*types.AttributeValueMemberS)
+		if !ok {
+			return errors.New("missing profile row key")
+		}
+		writes = append(writes, types.TransactWriteItem{Delete: &types.Delete{
+			TableName: &a.Table, Key: identityKey(profilePermissionsPK, sk.Value),
+		}})
+	}
+	_, err = a.DDB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: writes})
+	return err
 }
 
 func listModules(ctx context.Context, a *App) (events.APIGatewayV2HTTPResponse, error) {

@@ -34,9 +34,16 @@ const PASSWORD_RESET_EMAIL_PARAM_ARN = {
   "Fn::Sub": `arn:\${AWS::Partition}:ssm:${REGION}:\${AWS::AccountId}:parameter${PASSWORD_RESET_EMAIL_PARAM}`,
 };
 const rw = [dynamodbCrudPolicy(TABLE_ARN), ssmReadPolicy(PARAM_ARN)];
+const identityConditionCheck = { Effect: "Allow" as const, Action: ["dynamodb:ConditionCheckItem"], Resource: TABLE_ARN };
+const userAssignmentPolicies = [...rw, identityConditionCheck];
 const profilePhotoPolicies = [s3ObjectPolicy(`${PROFILE_PHOTOS_BUCKET_ARN}/profile-photos/*`)];
 const sessionPolicies = [...rw, s3ReadPolicy(`${PROFILE_PHOTOS_BUCKET_ARN}/profile-photos/*`)];
-const sessionMfaPolicies = [...sessionPolicies, ssmReadPolicy(MFA_KEY_PARAM_ARN)];
+const openSessionPolicies = [
+  ...sessionPolicies,
+  ssmReadPolicy(MFA_KEY_PARAM_ARN),
+  // La apertura de sesión comprueba las filas de Usuarios en la misma transacción.
+  identityConditionCheck,
+];
 const accountMfaPolicies = [dynamodbCrudPolicy(TABLE_ARN), ssmReadPolicy(MFA_KEY_PARAM_ARN)];
 const passwordResetPolicies = [dynamodbCrudPolicy(TABLE_ARN), ssmReadPolicy(PASSWORD_RESET_EMAIL_PARAM_ARN)];
 const endpoints: GoHttpEndpoint[] = [
@@ -46,7 +53,7 @@ const endpoints: GoHttpEndpoint[] = [
     path: "/auth/login",
     public: true,
     timeout: 10,
-    policies: sessionMfaPolicies,
+    policies: openSessionPolicies,
   },
   {
     name: "fn-verificar-mfa-v1",
@@ -54,7 +61,7 @@ const endpoints: GoHttpEndpoint[] = [
     path: "/auth/mfa/verificar",
     public: true,
     timeout: 10,
-    policies: sessionMfaPolicies,
+    policies: openSessionPolicies,
   },
   { name: "fn-obtener-mfa-cuenta-v1", method: "GET", path: "/auth/cuenta/mfa", timeout: 10, policies: accountMfaPolicies },
   { name: "fn-iniciar-mfa-cuenta-v1", method: "POST", path: "/auth/cuenta/mfa/inicio", timeout: 10, policies: accountMfaPolicies },
@@ -110,10 +117,10 @@ const endpoints: GoHttpEndpoint[] = [
     name: "fn-guardar-usuario-v1",
     method: "POST",
     path: "/iam/usuarios",
-    policies: rw,
+    policies: userAssignmentPolicies,
   },
-  { name: "fn-actualizar-usuario-v1", method: "PUT", path: "/iam/usuarios/{id}", policies: rw },
-  { name: "fn-cambiar-estado-usuario-v1", method: "PATCH", path: "/iam/usuarios/{id}", policies: rw },
+  { name: "fn-actualizar-usuario-v1", method: "PUT", path: "/iam/usuarios/{id}", policies: userAssignmentPolicies },
+  { name: "fn-cambiar-estado-usuario-v1", method: "PATCH", path: "/iam/usuarios/{id}", policies: userAssignmentPolicies },
   { name: "fn-eliminar-usuario-v1", method: "DELETE", path: "/iam/usuarios/{id}", policies: rw },
   {
     name: "fn-listar-perfiles-v1",

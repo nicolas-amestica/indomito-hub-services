@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export AWS_PAGER=""
 
 PROFILE="pa-dev"
 REGION="us-east-1"
 STACK="indomito-hub-infra-ddb-dev"
 SCOPE="CTZ"
 CATALOG_PK="CAT#SRV#01M4C8DS4AM33H5PN9RTY3372Z"
-TABLE="$(aws cloudformation describe-stacks --stack-name "$STACK" --profile "$PROFILE" --region "$REGION" --query "Stacks[0].Outputs[?OutputKey=='CatalogosTableName'].OutputValue | [0]" --output text --no-cli-pager)"
+TABLE="$(aws cloudformation describe-stacks --stack-name "$STACK" --profile "$PROFILE" --region "$REGION" --query "Stacks[0].Outputs[?OutputKey=='CatalogosTableName'].OutputValue | [0]" --output text)"
 
 if [[ -z "$TABLE" || "$TABLE" == "None" ]]; then
   echo "No se pudo resolver la tabla de catalogos desde $STACK" >&2
@@ -19,7 +20,6 @@ aws dynamodb put-item \
   --condition-expression "attribute_not_exists(pk) OR catalogPk = :catalogPk" \
   --expression-attribute-values "{\":catalogPk\":{\"S\":\"$CATALOG_PK\"}}" \
   --profile "$PROFILE" \
-  --region "$REGION" \
-  --no-cli-pager
+  --region "$REGION"
 
 echo "Relacion $SCOPE -> $CATALOG_PK configurada en $TABLE."

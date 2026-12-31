@@ -13,6 +13,7 @@ import (
 
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/fxamacker/cbor/v2"
+	"ind-hub-api-gox-sls-pri-gh/services/api-identity/domain"
 )
 
 const (
@@ -65,7 +66,7 @@ func rpHash(rpID string) []byte { sum := sha256.Sum256([]byte(rpID)); return sum
 func (s *softAuthenticator) register(t *testing.T, options map[string]any) json.RawMessage {
 	t.Helper()
 	challenge := options["publicKey"].(map[string]any)["challenge"].(string)
-	x, y := s.key.PublicKey.X.FillBytes(make([]byte, 32)), s.key.PublicKey.Y.FillBytes(make([]byte, 32))
+	x, y := s.key.X.FillBytes(make([]byte, 32)), s.key.Y.FillBytes(make([]byte, 32))
 	cose, err := cbor.Marshal(map[int]any{1: coseKeyTypeE, 3: coseES256, -1: 1, -2: x, -3: y})
 	if err != nil {
 		t.Fatal(err)
@@ -350,6 +351,9 @@ func TestPasskeyIntegration_AdminResetRemovesPasskeys(t *testing.T) {
 
 func TestPasskeyIntegration_EditingAUserKeepsItsPasskeys(t *testing.T) {
 	h := newPasskeyHarness(t)
+	if err := put(h.ctx, h.app, domain.Profile{PK: profilePermissionsPK, SK: "PFL#OPE#METADATA", Code: "OPE", Active: true}); err != nil {
+		t.Fatal(err)
+	}
 	h.seedUser("admin", "admin@example.com", "ADMIN")
 	h.seedUser("u1", "op@example.com", "OPE")
 	h.registerPasskey(t, "u1", newSoftAuthenticator(t), "Llave")

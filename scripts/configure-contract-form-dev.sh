@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export AWS_PAGER=""
 
 PROFILE="pa-dev"
 REGION="us-east-1"
@@ -19,7 +20,7 @@ SOURCES=(
   "$ROOT_DIR/services/api-contract/config/program-form.pgr.json"
 )
 
-TABLE="$(aws cloudformation describe-stacks --stack-name "$STACK" --profile "$PROFILE" --region "$REGION" --query "Stacks[0].Outputs[?OutputKey=='CatalogosTableName'].OutputValue | [0]" --output text --no-cli-pager)"
+TABLE="$(aws cloudformation describe-stacks --stack-name "$STACK" --profile "$PROFILE" --region "$REGION" --query "Stacks[0].Outputs[?OutputKey=='CatalogosTableName'].OutputValue | [0]" --output text)"
 if [[ -z "$TABLE" || "$TABLE" == "None" ]]; then
   echo "No se pudo resolver la tabla de catalogos desde $STACK" >&2
   exit 1
@@ -52,7 +53,7 @@ with open(sys.argv[2], "w", encoding="utf-8") as target:
     json.dump(item, target, ensure_ascii=False)
 PY
 
-aws dynamodb put-item --table-name "$TABLE" --item "file://$ITEM_FILE" --profile "$PROFILE" --region "$REGION" --no-cli-pager
+aws dynamodb put-item --table-name "$TABLE" --item "file://$ITEM_FILE" --profile "$PROFILE" --region "$REGION"
 echo "Configuración $(basename "$SOURCE") guardada en $TABLE."
 done
 
@@ -66,8 +67,7 @@ if [[ "$REMOVE_LEGACY_CATALOG" == "true" ]]; then
       --limit 25 \
       --profile "$PROFILE" \
       --region "$REGION" \
-      --output json \
-      --no-cli-pager)"
+      --output json)"
     COUNT="$(python3 -c 'import json,sys; print(len(json.load(sys.stdin)["Items"]))' <<<"$KEYS")"
     if [[ "$COUNT" == "0" ]]; then
       break
@@ -76,8 +76,7 @@ if [[ "$REMOVE_LEGACY_CATALOG" == "true" ]]; then
     aws dynamodb batch-write-item \
       --request-items "file://$ITEM_FILE" \
       --profile "$PROFILE" \
-      --region "$REGION" \
-      --no-cli-pager
+      --region "$REGION"
   done
   echo "Partición legacy CATALOG eliminada de $TABLE."
 else
