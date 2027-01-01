@@ -54,9 +54,11 @@ func handleIdentity(ctx context.Context, app *App, req events.APIGatewayV2HTTPRe
 	path := req.RawPath
 	switch {
 	case app.RefreshEnabled && method == "POST" && path == refreshPath+"/renovacion":
-		return manageRefresh(ctx, app, req, false)
+		return manageRefresh(ctx, app, req, refreshRenew)
+	case app.RefreshEnabled && method == "POST" && path == refreshPath+"/confirmacion":
+		return manageRefresh(ctx, app, req, refreshConfirm)
 	case app.RefreshEnabled && method == "POST" && path == refreshPath+"/revocacion":
-		return manageRefresh(ctx, app, req, true)
+		return manageRefresh(ctx, app, req, refreshRevoke)
 	case method == "POST" && path == "/auth/login":
 		return login(ctx, app, req)
 	case method == "POST" && path == "/auth/mfa/passkey/opciones":
