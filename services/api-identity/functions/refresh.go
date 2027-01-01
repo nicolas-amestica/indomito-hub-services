@@ -22,12 +22,25 @@ import (
 )
 
 const (
-	refreshPath       = "/auth/sesion"
-	refreshCookieName = "__Secure-identity-refresh"
-	refreshLifetime   = 24 * time.Hour
+	refreshPath               = "/auth/sesion"
+	refreshCookieName         = "__Secure-identity-refresh"
+	refreshLifetime           = 24 * time.Hour
+	refreshConfirmationWindow = 2 * time.Minute
+	refreshPending            = "PENDING"
+	refreshActive             = "ACTIVE"
+)
+
+type refreshOperation int
+
+const (
+	refreshRenew refreshOperation = iota
+	refreshRevoke
+	refreshConfirm
 )
 
 type refreshSession struct {
+	Status    string `dynamodbav:"status,omitempty"`
+	ConfirmBy int64  `dynamodbav:"confirmBy,omitempty"`
 	PK        string `dynamodbav:"pk"`
 	SK        string `dynamodbav:"sk"`
 	UserID    string `dynamodbav:"userId"`
@@ -86,7 +99,8 @@ func refreshOrigin(a *App, req events.APIGatewayV2HTTPRequest) string {
 }
 
 func wantsRefresh(a *App, req events.APIGatewayV2HTTPRequest) bool {
-	return a.RefreshEnabled && refreshHeader(req, "X-Identity-Refresh") == "1"
+	mode := refreshHeader(req, "X-Identity-Refresh")
+	return a.RefreshEnabled && (mode == "1" || mode == "2")
 }
 
 func refreshRejected() (events.APIGatewayV2HTTPResponse, error) {
@@ -230,6 +244,9 @@ func openIdentitySession(ctx context.Context, a *App, req events.APIGatewayV2HTT
 		TokenHash: refreshDigest(token), CSRFHash: refreshDigest(csrf),
 		ExpiresAt: time.Now().Add(refreshLifetime).Unix(),
 	}
+	if refreshHeader(req, "X-Identity-Refresh") == "2" {
+		s.Status = refreshPending
+	}
 	current, checks, err := readRefreshAuthority(ctx, a, s)
 	if err != nil {
 		return refreshWriteError(err)
@@ -241,6 +258,10 @@ func openIdentitySession(ctx context.Context, a *App, req events.APIGatewayV2HTT
 	}
 	for k, v := range extras {
 		session[k] = v
+	}
+	if s.Status == refreshPending {
+		s.ConfirmBy = time.Now().Add(refreshConfirmationWindow).Unix()
+		session["refreshConfirmBy"] = s.ConfirmBy
 	}
 	item, err := attributevalue.MarshalMap(s)
 	if err != nil {
@@ -290,7 +311,7 @@ func readRefreshCookie(req events.APIGatewayV2HTTPRequest) (id, token string) {
 	return id, token
 }
 
-func manageRefresh(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest, revoke bool) (res events.APIGatewayV2HTTPResponse, err error) {
+func manageRefresh(ctx context.Context, a *App, req events.APIGatewayV2HTTPRequest, operation refreshOperation) (res events.APIGatewayV2HTTPResponse, err error) {
 	defer func() {
 		if res.Headers == nil {
 			res.Headers = make(map[string]string)
@@ -323,6 +344,9 @@ func manageRefresh(ctx context.Context, a *App, req events.APIGatewayV2HTTPReque
 	}
 	csrfHash := refreshDigest(csrf)
 	if subtle.ConstantTimeCompare([]byte(s.TokenHash), []byte(tokenHash)) != 1 {
+		if operation == refreshConfirm {
+			return refreshRejected()
+		}
 		return rejectRefreshReplay(ctx, a, s, tokenHash, csrfHash, false)
 	}
 	if subtle.ConstantTimeCompare([]byte(s.CSRFHash), []byte(csrfHash)) != 1 {
@@ -331,7 +355,10 @@ func manageRefresh(ctx context.Context, a *App, req events.APIGatewayV2HTTPReque
 	key := identityKey(s.PK, s.SK)
 	condition := aws.String("tokenHash = :previous AND expiresAt > :now")
 	values := map[string]types.AttributeValue{":previous": &types.AttributeValueMemberS{Value: tokenHash}}
-	if revoke {
+	if operation == refreshConfirm {
+		return confirmRefresh(ctx, a, s, tokenHash, csrfHash)
+	}
+	if operation == refreshRevoke {
 		values[":now"] = numberValue(time.Now().Unix())
 		_, err := a.DDB.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: &a.Table, Key: key, ConditionExpression: condition, ExpressionAttributeValues: values})
 		if refreshTransactionConflict(err) {
@@ -345,6 +372,11 @@ func manageRefresh(ctx context.Context, a *App, req events.APIGatewayV2HTTPReque
 		}
 		return events.APIGatewayV2HTTPResponse{StatusCode: http.StatusNoContent, Cookies: []string{refreshCookie("", 0)}}, nil
 	}
+	if s.Status != "" && s.Status != refreshActive {
+		return refreshRejected()
+	}
+	condition = aws.String(*condition + " AND (attribute_not_exists(#status) OR #status = :active)")
+	values[":active"] = &types.AttributeValueMemberS{Value: refreshActive}
 	u, checks, err := readRefreshAuthority(ctx, a, s)
 	if err != nil {
 		return refreshWriteError(err)
@@ -364,13 +396,25 @@ func manageRefresh(ctx context.Context, a *App, req events.APIGatewayV2HTTPReque
 	values[":now"] = numberValue(time.Now().Unix())
 	values[":next"] = &types.AttributeValueMemberS{Value: refreshDigest(next)}
 	values[":csrf"] = &types.AttributeValueMemberS{Value: refreshDigest(nextCSRF)}
+	update := "SET tokenHash = :next, csrfHash = :csrf"
+	if s.Status == refreshActive {
+		update += ", #status = :pending, confirmBy = :confirmBy"
+		values[":pending"] = &types.AttributeValueMemberS{Value: refreshPending}
+		confirmBy := time.Now().Add(refreshConfirmationWindow).Unix()
+		if s.ExpiresAt < confirmBy {
+			confirmBy = s.ExpiresAt
+		}
+		values[":confirmBy"] = numberValue(confirmBy)
+		data["refreshConfirmBy"] = confirmBy
+	}
 	spent := identityKey(s.PK, "SPENT#"+tokenHash)
 	spent["csrfHash"] = &types.AttributeValueMemberS{Value: csrfHash}
 	spent["expiresAt"] = numberValue(s.ExpiresAt)
 	checks = append(checks,
 		types.TransactWriteItem{Update: &types.Update{
 			TableName: &a.Table, Key: key, ConditionExpression: condition, ExpressionAttributeValues: values,
-			UpdateExpression: aws.String("SET tokenHash = :next, csrfHash = :csrf"),
+			ExpressionAttributeNames: map[string]string{"#status": "status"},
+			UpdateExpression:         aws.String(update),
 		}},
 		types.TransactWriteItem{Put: &types.Put{
 			TableName: &a.Table, Item: spent, ConditionExpression: aws.String("attribute_not_exists(pk)"),
@@ -398,6 +442,33 @@ func manageRefresh(ctx context.Context, a *App, req events.APIGatewayV2HTTPReque
 		return refreshWriteError(err)
 	}
 	return prepared, nil
+}
+
+// confirmRefresh aplica la confirmación solo al par vigente de la generación.
+func confirmRefresh(ctx context.Context, a *App, s refreshSession, tokenHash, csrfHash string) (events.APIGatewayV2HTTPResponse, error) {
+	values := map[string]types.AttributeValue{
+		":token":   &types.AttributeValueMemberS{Value: tokenHash},
+		":csrf":    &types.AttributeValueMemberS{Value: csrfHash},
+		":origin":  &types.AttributeValueMemberS{Value: s.Origin},
+		":pending": &types.AttributeValueMemberS{Value: refreshPending},
+		":active":  &types.AttributeValueMemberS{Value: refreshActive},
+	}
+	for attempt := 0; ; attempt++ {
+		values[":now"] = numberValue(time.Now().Unix())
+		_, err := a.DDB.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+			TableName: &a.Table, Key: identityKey(s.PK, s.SK),
+			ConditionExpression:       aws.String("tokenHash = :token AND csrfHash = :csrf AND origin = :origin AND expiresAt > :now AND (#status = :active OR (#status = :pending AND confirmBy > :now))"),
+			UpdateExpression:          aws.String("SET #status = :active REMOVE confirmBy"),
+			ExpressionAttributeNames:  map[string]string{"#status": "status"},
+			ExpressionAttributeValues: values,
+		})
+		if err == nil {
+			return events.APIGatewayV2HTTPResponse{StatusCode: http.StatusNoContent}, nil
+		}
+		if !refreshTransactionConflict(err) || !waitForRefreshConflict(ctx, attempt) {
+			return refreshWriteError(err)
+		}
+	}
 }
 
 // Un marcador es inmutable y se crea en la misma transacción que consume el par.
